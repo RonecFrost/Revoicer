@@ -1,12 +1,9 @@
 name: Build Revoicer Windows
+run-name: Revoicer v0.5 - Seed-VC Windows build
 on:
   workflow_dispatch:
   push:
     branches: [main]
-    paths:
-      - '**.py'
-      - requirements.txt
-      - '.github/workflows/windows.yml'
 permissions:
   contents: write
 concurrency:
