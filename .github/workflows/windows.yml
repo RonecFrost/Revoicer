@@ -25,24 +25,25 @@ jobs:
         run: python -m pip install -r requirements.txt
       - name: Check source and effects
         run: |
-          python -m compileall revoicer.py voice.py remote.py
-          python -m unittest -v test_voice
+          python -m compileall revoicer.py voice.py remote.py adaptive.py
+          python -m unittest -v test_voice test_adaptive
       - name: Package standalone EXE
-        run: python -m PyInstaller --noconfirm --clean --onefile --windowed --name Revoicer --collect-all sounddevice --collect-all _sounddevice_data revoicer.py
+        run: python -m PyInstaller --noconfirm --clean --onefile --windowed --name Revoicer --collect-all sounddevice --collect-all _sounddevice_data --collect-all soundfile --collect-all _soundfile_data revoicer.py
       - uses: actions/upload-artifact@v4
         with:
           name: Revoicer-Windows-x64
           path: dist/Revoicer.exe
           if-no-files-found: error
       - name: Publish test release
+        continue-on-error: true
         env:
           GH_TOKEN: ${{ github.token }}
         shell: pwsh
         run: |
-          gh release view v0.2.0 2>$null
+          gh release view v0.3.0 2>$null
           if ($LASTEXITCODE -ne 0) {
-            gh release create v0.2.0 dist/Revoicer.exe --target "${{ github.sha }}" --title "Revoicer v0.2.0 - CPU Voice Workshop + phone remote" --notes "Early Windows x64 test build. Install VB-CABLE separately for Discord routing. No AI. Optional LAN phone controller." --prerelease
+            gh release create v0.3.0 dist/Revoicer.exe --target "${{ github.sha }}" --title "Revoicer v0.3.0 - Preset library + adaptive voice match" --notes "Early Windows x64 test build. Install VB-CABLE separately for Discord routing. No AI. Optional LAN phone controller." --prerelease
           } else {
-            gh release upload v0.2.0 dist/Revoicer.exe --clobber
+            gh release upload v0.3.0 dist/Revoicer.exe --clobber
           }
           if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
