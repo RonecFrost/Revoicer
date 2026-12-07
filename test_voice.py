@@ -1,4 +1,5 @@
 import unittest
+from remote import Remote
 import numpy as np
 from voice import Voice, RATE, BLOCK, DEFAULT, PRESETS, sanitize
 
@@ -33,6 +34,13 @@ class EffectsTest(unittest.TestCase):
         self.assertEqual(p["pitch"],12)
         self.assertEqual(p["echo"],0)
         self.assertEqual(p["gain"],0)
+
+class RemoteTest(unittest.TestCase):
+    def test_rejects_bind_addresses_outside_private_lan(self):
+        for address in ("0.0.0.0", "127.0.0.1", "203.0.113.1", "169.254.20.1"):
+            with self.subTest(address=address):
+                with self.assertRaisesRegex(ValueError, "private LAN IPv4"):
+                    Remote(address)
 
 if __name__=="__main__":
     unittest.main()
