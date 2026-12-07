@@ -25,13 +25,13 @@ jobs:
         run: python -m pip install -r requirements.txt
       - name: Check source and effects
         run: |
-          python -m compileall revoicer_qt.py audio_engine.py voice.py remote.py adaptive.py
-          python -m unittest -v test_voice test_adaptive test_qt
+          python -m compileall revoicer_qt.py audio_engine.py voice.py remote.py adaptive.py seed_runtime.py
+          python -m unittest -v test_voice test_adaptive test_qt test_seed
       - name: Package standalone EXE
         run: python -m PyInstaller --noconfirm --clean --onefile --windowed --name Revoicer --collect-all sounddevice --collect-all _sounddevice_data --collect-all soundfile --collect-all _soundfile_data revoicer_qt.py
       - uses: actions/upload-artifact@v4
         with:
-          name: Revoicer-Windows-v0.4-x64
+          name: Revoicer-Windows-v0.5-x64
           path: dist/Revoicer.exe
           if-no-files-found: error
       - name: Publish test release
@@ -40,10 +40,10 @@ jobs:
           GH_TOKEN: ${{ github.token }}
         shell: pwsh
         run: |
-          gh release view v0.4.0 2>$null
+          gh release view v0.5.0 2>$null
           if ($LASTEXITCODE -ne 0) {
-            gh release create v0.4.0 dist/Revoicer.exe --target "${{ github.sha }}" --title "Revoicer v0.4.0 - Modern Qt voice library" --notes "Early Windows x64 test build. Install VB-CABLE separately for Discord routing. No AI. Optional LAN phone controller." --prerelease
+            gh release create v0.5.0 dist/Revoicer.exe --target "${{ github.sha }}" --title "Revoicer v0.5.0 - Optional local Seed-VC Tiny" --notes "Early Windows x64 test build. Install VB-CABLE separately for Discord routing. Optional local AI runtime installed separately. Manual DSP and LAN controller retained." --prerelease
           } else {
-            gh release upload v0.4.0 dist/Revoicer.exe --clobber
+            gh release upload v0.5.0 dist/Revoicer.exe --clobber
           }
           if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
