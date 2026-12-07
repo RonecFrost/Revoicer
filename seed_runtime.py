@@ -1,5 +1,5 @@
 """Optional, isolated Seed-VC runtime. No user audio is sent over the network."""
-import json, os, re, shutil, subprocess, tempfile, time, urllib.request, zipfile
+import json, os, re, shutil, subprocess, tempfile, time, urllib.request, zipfile, threading
 from pathlib import Path
 from math import gcd
 import numpy as np
@@ -48,6 +48,15 @@ class SeedRuntime:
         self.marker=self.root/"ready.json"
         self.log=self.root/"revoicer-seed.log"
         self.live=None
+        self.cancel_event=threading.Event()
+        self.stage=0;self.stage_text="Preparing setup";self.download_fraction=None
+    def cancel(self):self.cancel_event.set()
+    def check_cancel(self):
+        if self.cancel_event.is_set():raise InterruptedError("Setup cancelled. Retry to reuse installed packages and caches.")
+    def progress(self,stage,message):
+        self.check_cancel();self.stage=stage;self.stage_text=message;self.download_fraction=None
+        self.root.mkdir(parents=True,exist_ok=True)
+        with self.log.open("a",encoding="utf8") as f:f.write("\n[Setup] "+message+"\n")
     def env(self):
         env=os.environ.copy()
         # Do not let PyInstaller's bundled Qt/Python libraries leak into the isolated runtime.
@@ -62,10 +71,20 @@ class SeedRuntime:
         (self.root/"tmp").mkdir(parents=True,exist_ok=True)
         return env
     def run(self,cmd,cwd=None):
+        self.check_cancel()
         self.root.mkdir(parents=True,exist_ok=True)
         with self.log.open("ab") as f:
             f.write(("\n> "+str(cmd)+"\n").encode());f.flush()
-            p=subprocess.run([str(x) for x in cmd],cwd=cwd or self.root,env=self.env(),stdout=f,stderr=subprocess.STDOUT,creationflags=flags())
+            p=subprocess.Popen([str(x) for x in cmd],cwd=cwd or self.root,env=self.env(),stdout=f,stderr=subprocess.STDOUT,creationflags=flags())
+            while p.poll() is None:
+                if self.cancel_event.wait(.2):
+                    if os.name=="nt":
+                        try:subprocess.run(["taskkill","/PID",str(p.pid),"/T","/F"],stdout=subprocess.DEVNULL,stderr=subprocess.DEVNULL,creationflags=flags(),timeout=10)
+                        except (OSError,subprocess.TimeoutExpired):pass
+                    if p.poll() is None:p.kill()
+                    p.wait()
+                    self.check_cancel()
+        self.check_cancel()
         if p.returncode:raise RuntimeError(f"Seed-VC command failed ({p.returncode}). See {self.log}")
     def ready(self):
         return self.marker.exists() and self.python.exists() and (self.code/"inference.py").exists() and (self.code/"revoicer_worker.py").exists()
@@ -73,26 +92,40 @@ class SeedRuntime:
         if os.name!="nt":raise RuntimeError("This installer targets Windows.")
         self.root.mkdir(parents=True,exist_ok=True)
         self.marker.unlink(missing_ok=True)
+        self.progress(1,"Preparing Python 3.10 virtual environment")
         if not self.python.exists():
             if not shutil.which("py"):raise RuntimeError("Install Python 3.10 x64 from python.org with the Windows py launcher, then retry.")
             self.run(["py","-3.10","-m","venv",self.root/"venv"])
-        if not (self.code/"inference.py").exists():
+        self.progress(2,"Downloading and extracting Seed-VC source")
+        if not (self.code/"inference.py").exists() or not (self.code/"configs/presets/config_dit_mel_seed_uvit_xlsr_tiny.yml").exists():
             # Fixed upstream revision, no arbitrary URL or shell execution.
             archive=self.root/"source.zip"
-            with urllib.request.urlopen(f"https://github.com/Plachtaa/seed-vc/archive/{REV}.zip",timeout=120) as src,archive.open("wb") as dst:shutil.copyfileobj(src,dst)
+            with urllib.request.urlopen(f"https://github.com/Plachtaa/seed-vc/archive/{REV}.zip",timeout=15) as src,archive.open("wb") as dst:
+                total=int(src.headers.get("Content-Length") or 0);received=0
+                while True:
+                    self.check_cancel();chunk=src.read(65536)
+                    if not chunk:break
+                    dst.write(chunk);received+=len(chunk)
+                    if total:self.download_fraction=min(1.,received/total)
+            self.download_fraction=None
             with zipfile.ZipFile(archive) as z:
                 for entry in z.infolist():
                     target=(self.root/entry.filename).resolve()
                     if not target.is_relative_to(self.root):raise ValueError("Unsafe archive path")
-                z.extractall(self.root)
+                for entry in z.infolist():
+                    self.check_cancel();z.extract(entry,self.root)
             archive.unlink()
         if not (self.code/"inference.py").exists():raise RuntimeError("Upstream extraction failed")
+        self.progress(3,"Updating pip")
         self.run([self.python,"-m","pip","install","--upgrade","pip"])
+        self.progress(4,"Installing CUDA PyTorch (large download)")
         self.run([self.python,"-m","pip","install","torch==2.4.0","torchvision==0.19.0","torchaudio==2.4.0","--index-url","https://download.pytorch.org/whl/cu121"])
+        self.progress(5,"Installing Seed-VC dependencies")
         self.run([self.python,"-m","pip","install",*DEPS])
         (self.code/"revoicer_worker.py").write_text(WORKER,encoding="utf8")
+        self.progress(6,"Testing Python imports and CUDA GPU")
         self.run([self.python,"-c","import torch, inference; print(torch.__version__,torch.cuda.is_available()); assert torch.cuda.is_available(), 'CUDA not available'; print(torch.cuda.get_device_name(0)); print((torch.ones(16,device='cuda',dtype=torch.float16)*2).sum().item())"],self.code)
-        self.marker.write_text(json.dumps({"revision":REV}),encoding="utf8")
+        self.check_cancel();self.marker.write_text(json.dumps({"revision":REV}),encoding="utf8");self.stage=7;self.stage_text="Setup complete"
         return f"Installed on {self.root}. Model weights download on first conversion."
     def convert(self,sample,reference,steps=4):
         if not self.ready():raise RuntimeError("Install Seed-VC first.")
