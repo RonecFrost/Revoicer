@@ -2,7 +2,7 @@ import os, tempfile, unittest
 os.environ.setdefault("QT_QPA_PLATFORM","offscreen")
 from pathlib import Path
 from PySide6.QtWidgets import QApplication,QDialog,QListWidget
-from revoicer_qt import Library, Main, Editor, SetupProgress, art, STYLE
+from revoicer_qt import Library, Main, Editor, SetupProgress, ConversionProgress, art, STYLE
 from voice import PRESETS
 class UiTest(unittest.TestCase):
     @classmethod
@@ -39,3 +39,15 @@ class UiTest(unittest.TestCase):
             e.spins["cave"].setValue(42)
             e.name.setText("Test voice");e.save();self.assertIn("Test voice",w.lib.custom);self.assertEqual(w.lib.custom["Test voice"]["cave"],42)
             p=SetupProgress(w,w.seed);p.show();p.cancel();self.assertTrue(w.seed.cancel_event.is_set());p.finish(None,"cancelled");p.close();w.close()
+
+    def test_conversion_progress(self):
+        with tempfile.TemporaryDirectory() as d:
+            w=Main(Library(Path(d)),smoke=True)
+            e=Editor(w);w.seed.root.mkdir(parents=True,exist_ok=True)
+            w.seed.convert_log.write_text("REVOICER_STAGE=Loading models\n",encoding="utf8")
+            p=ConversionProgress(e,w.seed);e.conversion_dialog=p;p.refresh()
+            self.assertEqual(p.stage.text(),"Loading models")
+            self.assertFalse(p.play_btn.isEnabled())
+            p.cancel();self.assertTrue(w.seed.convert_cancel.is_set())
+            p.finish(None,"cancelled");self.assertFalse(p.play_btn.isEnabled())
+            p.close();e.reject();w.close()
