@@ -2,7 +2,7 @@ import os, tempfile, unittest
 os.environ.setdefault("QT_QPA_PLATFORM","offscreen")
 from pathlib import Path
 from PySide6.QtWidgets import QApplication,QDialog,QListWidget
-from revoicer_qt import Library, Main, Editor, art, STYLE
+from revoicer_qt import Library, Main, Editor, SetupProgress, art, STYLE
 from voice import PRESETS
 class UiTest(unittest.TestCase):
     @classmethod
@@ -26,3 +26,13 @@ class UiTest(unittest.TestCase):
             lib=Library(root);self.assertEqual(lib.custom["Old"]["pitch"],3)
             lib.move("Old","Campaign/New");self.assertIn("Campaign/New",lib.custom)
             lib.delete("Campaign/New");self.assertNotIn("Campaign/New",lib.custom)
+
+    def test_small_editor_footer(self):
+        with tempfile.TemporaryDirectory() as d:
+            w=Main(Library(Path(d)),smoke=True)
+            e=Editor(w);e.resize(400,240);e.show();self.app.processEvents()
+            self.assertTrue(e.save_button.isVisible())
+            self.assertLessEqual(e.save_button.mapTo(e,e.save_button.rect().bottomRight()).y(),e.height())
+            self.assertGreater(e.scroll.verticalScrollBar().maximum(),0)
+            e.name.setText("Test voice");e.save();self.assertIn("Test voice",w.lib.custom)
+            p=SetupProgress(w,w.seed);p.show();p.cancel();self.assertTrue(w.seed.cancel_event.is_set());p.finish(None,"cancelled");p.close();w.close()
