@@ -47,10 +47,11 @@ def profile_file(path):
 
 class Adaptive:
     def __init__(self):
-        self.buf=np.zeros(480);self.blocks=0;self.correction=np.zeros(3);self.baseline=None;self.target=None
+        self.buf=np.zeros(480);self.blocks=0;self.correction=np.zeros(3);self.baseline=None;self.target=None;self.spread=3.
     def adjust(self,x,p):
         if p.get("adaptive",0)<=0:
-            self.__init__();return p
+            if self.target is not None:self.__init__()
+            return p
         target=(p["target_pitch"],p["target_bass"],p["target_treble"],p["target_range"])
         if target!=self.target:
             self.__init__();self.target=target
@@ -61,9 +62,11 @@ class Adaptive:
             f=features(self.buf)
             if f is not None:
                 if self.baseline is None:self.baseline=f.copy()
-                else:self.baseline=.98*self.baseline+.02*f
+                else:
+                    self.spread=.98*self.spread+.02*abs(f[0]-self.baseline[0])*1.25
+                    self.baseline=.98*self.baseline+.02*f
                 base=self.baseline
-                desired=12*np.log2(target[0]/100)+(f[0]-base[0])*p["expression"]/100
+                desired=12*np.log2(target[0]/100)+(f[0]-base[0])*p["expression"]/100*np.clip(target[3]/max(1,self.spread),.5,2.)
                 aim=np.array([desired-f[0],target[1]-base[1]-.25*(f[1]-base[1]),target[2]-base[2]-.25*(f[2]-base[2])])
                 aim=np.clip(aim,[-12,-10,-10],[12,10,10])
                 self.correction+=.18*(aim-self.correction)
