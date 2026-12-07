@@ -20,3 +20,11 @@ class SeedTest(unittest.TestCase):
     def test_worker_syntax_and_uninstalled(self):
         compile(WORKER,"revoicer_worker.py","exec")
         with tempfile.TemporaryDirectory() as d:self.assertFalse(SeedRuntime(d).ready())
+
+    def test_raw_download_progress(self):
+        import sys
+        with tempfile.TemporaryDirectory() as d:
+            r=SeedRuntime(d)
+            r.run([sys.executable,"-c","print('Progress 100 of 500',flush=True);print('Progress 500 of 500',flush=True)"])
+            self.assertEqual(r.download_fraction,1)
+            self.assertEqual(r.transfer[:2],(500,500))
