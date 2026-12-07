@@ -207,7 +207,8 @@ class App:
                 raise ValueError("Invalid folder or preset name")
         return key
     def populate(self):
-        self.list.delete(*self.list.get_children())
+        children=self.list.get_children()
+        if children:self.list.delete(*children)
         self.path_label.configure(text="Voice Library / "+self.folder)
         prefix=self.folder+"/" if self.folder else ""
         folders=set(self.folders)
@@ -275,6 +276,41 @@ class App:
                     msg=str(e);self.root.after(0,lambda:status.set(msg) if win.winfo_exists() else None)
             threading.Thread(target=work,daemon=True).start()
         ttk.Button(top,text="Import reference audio",command=analyze).pack(side="right")
+        sample=[None]
+        preview=ttk.Frame(win,padding=8);preview.pack(fill="x")
+        def record_sample():
+            if self.audio.streams:
+                status.set("Stop live audio first to record privately.");return
+            try:src=self.inputs[self.inbox.get()]
+            except KeyError:status.set("Select a microphone first.");return
+            status.set("Recording five seconds...")
+            def work():
+                try:
+                    with sd.InputStream(device=src,samplerate=RATE,channels=1,dtype="float32") as stream:
+                        x,_=stream.read(RATE*5)
+                    sample[0]=x[:,0].copy();self.root.after(0,lambda:status.set("Sample recorded."))
+                except Exception as e:
+                    msg=str(e);self.root.after(0,lambda:status.set(msg))
+            threading.Thread(target=work,daemon=True).start()
+        def play_sample(processed):
+            if sample[0] is None:status.set("Record a sample first.");return
+            monitor=self.outputs.get(self.monbox.get())
+            if monitor is None or monitor==self.outputs.get(self.outbox.get()):
+                status.set("Select a separate headphone monitor device first.");return
+            p=sanitize({k:v.get() for k,v in vars.items()})
+            def work():
+                try:
+                    x=sample[0]
+                    if processed:
+                        engine=Voice();x=np.concatenate([engine.process(x[i:i+BLOCK],p) for i in range(0,len(x),BLOCK)])
+                    with sd.OutputStream(device=monitor,samplerate=RATE,channels=1,dtype="float32") as stream:stream.write(x.reshape(-1,1))
+                except Exception as e:
+                    msg=str(e);self.root.after(0,lambda:status.set(msg))
+            threading.Thread(target=work,daemon=True).start()
+        ttk.Button(preview,text="Record 5s privately",command=record_sample).pack(side="left")
+        ttk.Button(preview,text="Play original",command=lambda:play_sample(False)).pack(side="left",padx=5)
+        ttk.Button(preview,text="Play processed",command=lambda:play_sample(True)).pack(side="left")
+
         ttk.Label(win,textvariable=status,wraplength=650).pack(fill="x",padx=10)
         canvas=tk.Canvas(win,bg="#151821",highlightthickness=0);bar=ttk.Scrollbar(win,command=canvas.yview);canvas.configure(yscrollcommand=bar.set)
         bar.pack(side="right",fill="y");canvas.pack(fill="both",expand=True)
