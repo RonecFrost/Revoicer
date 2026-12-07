@@ -1,5 +1,5 @@
 name: Build Revoicer Windows
-run-name: Revoicer v0.5.1 - Seed-VC Windows build
+run-name: Revoicer v0.6.0 - Seed-VC Windows build
 on:
   workflow_dispatch:
   push:
@@ -28,7 +28,7 @@ jobs:
         run: python -m PyInstaller --noconfirm --clean --onefile --windowed --name Revoicer --collect-all sounddevice --collect-all _sounddevice_data --collect-all soundfile --collect-all _soundfile_data revoicer_qt.py
       - uses: actions/upload-artifact@v4
         with:
-          name: Revoicer-Windows-v0.5.1-x64
+          name: Revoicer-Windows-v0.6.0-x64
           path: dist/Revoicer.exe
           if-no-files-found: error
       - name: Publish test release
@@ -37,10 +37,10 @@ jobs:
           GH_TOKEN: ${{ github.token }}
         shell: pwsh
         run: |
-          gh release view v0.5.1 2>$null
+          gh release view v0.6.0 2>$null
           if ($LASTEXITCODE -ne 0) {
-            gh release create v0.5.1 dist/Revoicer.exe --target "${{ github.sha }}" --title "Revoicer v0.5.1 - Editor and installer fixes" --notes "Early Windows x64 test build. Install VB-CABLE separately for Discord routing. Optional local AI runtime installed separately. Manual DSP and LAN controller retained." --prerelease
+            gh release create v0.6.0 dist/Revoicer.exe --target "${{ github.sha }}" --title "Revoicer v0.6.0 - Live preview and expanded effects" --notes "Early Windows x64 test build. Install VB-CABLE separately for Discord routing. Optional local AI runtime installed separately. Manual DSP and LAN controller retained." --prerelease
           } else {
-            gh release upload v0.5.1 dist/Revoicer.exe --clobber
+            gh release upload v0.6.0 dist/Revoicer.exe --clobber
           }
           if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
