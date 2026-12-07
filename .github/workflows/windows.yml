@@ -1,5 +1,5 @@
 name: Build Revoicer Windows
-run-name: Revoicer v0.6.1 - Seed-VC Windows build
+run-name: Revoicer Windows build (${{ github.sha }})
 on:
   workflow_dispatch:
   push:
@@ -18,6 +18,13 @@ jobs:
         with:
           python-version: '3.12'
           architecture: x64
+      - name: Read release version
+        id: version
+        shell: pwsh
+        run: |
+          $v = python -c "from version import __version__; print(__version__)"
+          "number=$v" >> $env:GITHUB_OUTPUT
+          python version.py
       - name: Install dependencies
         run: python -m pip install -r requirements.txt
       - name: Check source and effects
@@ -25,11 +32,11 @@ jobs:
           python -m compileall revoicer_qt.py audio_engine.py voice.py remote.py adaptive.py seed_runtime.py
           python -m unittest -v test_voice test_adaptive test_qt test_seed
       - name: Package standalone EXE
-        run: python -m PyInstaller --noconfirm --clean --onefile --windowed --name Revoicer --collect-all sounddevice --collect-all _sounddevice_data --collect-all soundfile --collect-all _soundfile_data revoicer_qt.py
+        run: python -m PyInstaller --noconfirm --clean --onefile --windowed --name "Revoicer-v${{ steps.version.outputs.number }}" --version-file windows-version.txt --collect-all sounddevice --collect-all _sounddevice_data --collect-all soundfile --collect-all _soundfile_data revoicer_qt.py
       - uses: actions/upload-artifact@v4
         with:
-          name: Revoicer-Windows-v0.6.1-x64
-          path: dist/Revoicer.exe
+          name: Revoicer-Windows-v${{ steps.version.outputs.number }}-x64
+          path: dist/Revoicer-v${{ steps.version.outputs.number }}.exe
           if-no-files-found: error
       - name: Publish test release
         continue-on-error: true
@@ -37,10 +44,10 @@ jobs:
           GH_TOKEN: ${{ github.token }}
         shell: pwsh
         run: |
-          gh release view v0.6.1 2>$null
+          gh release view v${{ steps.version.outputs.number }} 2>$null
           if ($LASTEXITCODE -ne 0) {
-            gh release create v0.6.1 dist/Revoicer.exe --target "${{ github.sha }}" --title "Revoicer v0.6.1 - AI conversion feedback and cancellation" --notes "Early Windows x64 test build. Install VB-CABLE separately for Discord routing. Optional local AI runtime installed separately. Manual DSP and LAN controller retained." --prerelease
+            gh release create v${{ steps.version.outputs.number }} dist/Revoicer-v${{ steps.version.outputs.number }}.exe --target "${{ github.sha }}" --title "Revoicer v${{ steps.version.outputs.number }} - AI conversion feedback and cancellation" --notes "Early Windows x64 test build. Install VB-CABLE separately for Discord routing. Optional local AI runtime installed separately. Manual DSP and LAN controller retained." --prerelease
           } else {
-            gh release upload v0.6.1 dist/Revoicer.exe --clobber
+            gh release upload v${{ steps.version.outputs.number }} dist/Revoicer-v${{ steps.version.outputs.number }}.exe --clobber
           }
           if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
