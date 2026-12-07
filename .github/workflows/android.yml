@@ -32,19 +32,20 @@ jobs:
       - name: Prepare download
         run: |
           mkdir -p dist
-          cp android/app/build/outputs/apk/debug/app-debug.apk dist/Revoicer-Android-v0.1.apk
-          "$ANDROID_HOME/build-tools/34.0.0/apksigner" verify --verbose dist/Revoicer-Android-v0.1.apk
+          cp android/app/build/outputs/apk/debug/app-debug.apk dist/Revoicer-Android-v0.3.apk
+          "$ANDROID_HOME/build-tools/34.0.0/apksigner" verify --verbose dist/Revoicer-Android-v0.3.apk
       - uses: actions/upload-artifact@v4
         with:
-          name: Revoicer-Android-v0.1
-          path: dist/Revoicer-Android-v0.1.apk
+          name: Revoicer-Android-v0.3
+          path: dist/Revoicer-Android-v0.3.apk
           if-no-files-found: error
       - name: Publish APK
+        continue-on-error: true
         env:
           GH_TOKEN: ${{ github.token }}
         run: |
-          if gh release view android-v0.1 >/dev/null 2>&1; then
-            gh release upload android-v0.1 dist/Revoicer-Android-v0.1.apk --clobber
+          if gh release view android-v0.3 >/dev/null 2>&1; then
+            gh release upload android-v0.3 dist/Revoicer-Android-v0.3.apk --clobber
           else
-            gh release create android-v0.1 dist/Revoicer-Android-v0.1.apk --target "${{ github.sha }}" --title "Revoicer Android v0.1" --notes "Offline record and audition, 15 effects, NPC presets, optional LAN remote. Debug-signed test APK; future builds may require uninstalling first." --prerelease
+            gh release create android-v0.3 dist/Revoicer-Android-v0.3.apk --target "${{ github.sha }}" --title "Revoicer Android v0.3" --notes "Preset folders, offline audition and adaptive profile playback, optional LAN remote. Debug-signed test APK; future builds may require uninstalling first." --prerelease
           fi
