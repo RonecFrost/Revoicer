@@ -1,6 +1,7 @@
 """CPU-only, stateful real-time voice DSP. Mono float32, 48 kHz."""
 import numpy as np
 from scipy.signal import butter, sosfilt
+from adaptive import Adaptive
 
 RATE = 48000
 BLOCK = 480
@@ -28,9 +29,11 @@ PRESETS = {
  "Demon": dict(pitch=-5,bass=5,drive=32,chorus=40,robot=15,reverb=18),
  "Sending Stone": dict(bass=-12,treble=-8,resonance=8,drive=20,robot=8),
 }
+ADAPTIVE_CONTROLS=[("adaptive","Adaptive strength (%)",0,150,1),("target_pitch","Reference pitch (Hz)",60,440,1),("target_bass","Reference low/mid ratio (dB)",-45,45,1),("target_treble","Reference high/mid ratio (dB)",-45,45,1),("target_range","Reference pitch spread",1,8,.1),("expression","Preserve expression (%)",0,100,1)]
+DEFAULT.update(adaptive=0,target_pitch=150,target_bass=0,target_treble=-15,target_range=3,expression=80)
 def sanitize(values):
     out = DEFAULT.copy()
-    for key, _, lo, hi, _ in CONTROLS:
+    for key, _, lo, hi, _ in CONTROLS+ADAPTIVE_CONTROLS:
         try:
             v = float(values.get(key, out[key]))
             if np.isfinite(v):
@@ -53,6 +56,7 @@ class Delay:
 
 class Voice:
     def __init__(self):
+        self.adaptive=Adaptive()
         self.pitchbuf=Delay(RATE)
         self.phase=0.
         self.clock=0
@@ -68,6 +72,7 @@ class Voice:
         n=len(x)
         if not n: return x
         dry=x.copy()
+        if not bypass:p=self.adaptive.adjust(x,p)
         pos=self.pitchbuf.pos
         self.pitchbuf.write(x)
         if abs(p["pitch"])>0.01:
