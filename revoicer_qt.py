@@ -13,6 +13,7 @@ from audio_engine import Audio
 from voice import RATE,BLOCK,DEFAULT,CONTROLS,ADAPTIVE_CONTROLS,PRESETS,Voice,sanitize
 from adaptive import profile_file
 from remote import Remote
+from seed_runtime import SeedRuntime, extract_reference
 
 DATA=Path.home()/"Revoicer"
 STYLE="""
@@ -178,13 +179,17 @@ class Bridge(QObject):
 class Editor(QDialog):
     def __init__(self,main,key=None):
         super().__init__(main);self.main=main;self.key=key;self.setWindowTitle("Voice Workshop");self.resize(800,780)
-        self.data=sanitize(main.lib.all().get(key,{}));self.meta=main.lib.info(key).copy();self.sample=None;self.busy=False
+        self.data=sanitize(main.lib.all().get(key,{}));self.meta=main.lib.info(key).copy();self.sample=None;self.busy=False;self.converted=None
         self.bridge=Bridge(self);self.bridge.done.connect(self.completed)
         root=QVBoxLayout(self);root.addWidget(label("Preset Workshop","heading"))
         form=QFormLayout();root.addLayout(form)
         self.name=QLineEdit((key.rsplit("/",1)[-1]+(" copy" if key in PRESETS else "")) if key else "")
         self.folder=QLineEdit(key.rpartition("/")[0] if key else main.folder);self.tags=QLineEdit(", ".join(self.meta.get("tags",[])));self.desc=QTextEdit(self.meta.get("description",""));self.desc.setMaximumHeight(75)
         form.addRow("Preset name",self.name);form.addRow("Folder path",self.folder);form.addRow("Tags (comma separated)",self.tags);form.addRow("Description",self.desc)
+        self.engine=QComboBox();self.engine.addItems(["Manual / Adaptive DSP","Seed-VC Tiny (local AI)"]);self.engine.setCurrentIndex(1 if self.meta.get("engine")=="seed" else 0);form.addRow("Processing engine",self.engine)
+        self.steps=QComboBox();self.steps.addItems([str(i) for i in range(4,11)]);self.steps.setCurrentText(str(self.meta.get("seed_steps",4)));form.addRow("AI diffusion steps",self.steps)
+        self.ref_status=label("AI reference: "+str(self.meta.get("seed_reference","None")),"muted");self.ref_status.setWordWrap(True);root.addWidget(self.ref_status)
+        refrow=QHBoxLayout();root.addLayout(refrow);refrow.addWidget(button("Choose AI reference",self.seed_reference,"violet"));refrow.addWidget(button("Convert / benchmark AI",self.seed_test,"primary"));refrow.addWidget(button("Play AI result",self.seed_play))
         row=QHBoxLayout();root.addLayout(row)
         self.picture=QLabel();self.picture.setPixmap(art(key or "",main.lib,144,86));row.addWidget(self.picture)
         row.addWidget(button("Choose portrait",self.choose_image));row.addWidget(button("Import reference audio",self.analyze,"violet"));row.addStretch()
@@ -223,8 +228,45 @@ class Editor(QDialog):
             for k,v in result.items():
                 if k in self.spins:self.spins[k].setValue(v)
             self.status.setText("Reference profile ready. Audition or save.")
-        elif isinstance(result,np.ndarray):self.sample=result;self.status.setText("Voice sample recorded.")
+        elif isinstance(result,tuple) and len(result)==2:
+            self.converted,stats=result
+            self.status.setText(f"AI conversion complete. RTF: {stats.get('rtf','unknown')} | GPU allocated: {stats.get('peak_mib','?')} MiB, reserved: {stats.get('reserved_mib','?')} / {stats.get('total_mib','?')} MiB. RTF < 1 is faster than audio duration; streaming still needs testing.")
+            self.main.last_seed_stats=stats
+        elif isinstance(result,Path):
+            self.meta["seed_reference"]=result.name;self.engine.setCurrentIndex(1);self.ref_status.setText("AI reference: "+result.name);self.status.setText("Reference clip extracted. Listen/test with recorded speech.")
+        elif isinstance(result,np.ndarray):self.sample=result;self.converted=None;self.status.setText("Voice sample recorded.")
         else:self.status.setText("Preview complete.")
+    def seed_reference(self):
+        path,_=QFileDialog.getOpenFileName(self,"Choose clean single-speaker reference","","Audio (*.wav *.flac *.ogg *.mp3);;All files (*)")
+        if not path:return
+        folder=self.main.lib.root/"references";folder.mkdir(exist_ok=True)
+        f=Path(path);key=hashlib.sha256((str(f.resolve())+str(f.stat().st_mtime_ns)+str(f.stat().st_size)).encode()).hexdigest()[:20]+".wav"
+        self.converted=None
+        self.work(lambda:extract_reference(path,folder/key),"Selecting a three-second reference clip…")
+    def seed_path(self):
+        name=self.meta.get("seed_reference","")
+        if not name or Path(name).name!=name:raise ValueError("Choose an AI reference first.")
+        p=self.main.lib.root/"references"/name
+        if not p.is_file():raise ValueError("Reference file missing.")
+        return p
+    def seed_test(self):
+        if self.sample is None:self.status.setText("Record a voice sample first.");return
+        if self.main.audio.streams:self.status.setText("Stop live audio before benchmarking.");return
+        if self.main.seed_busy:self.status.setText("Seed-VC setup is running.");return
+        try:ref=self.seed_path()
+        except ValueError as e:self.status.setText(str(e));return
+        if not self.main.seed.ready():self.status.setText("Use Seed-VC setup in the main window first.");return
+        sample=self.sample.copy();steps=int(self.steps.currentText())
+        self.work(lambda:self.main.seed.convert(sample,ref,steps),"Converting locally. First conversion may download model weights. See revoicer-seed.log.")
+    def seed_play(self):
+        if self.converted is None:self.status.setText("Convert a sample first.");return
+        dev=self.main.mon.currentData()
+        if dev is None or dev==self.main.dst.currentData():self.status.setText("Choose a separate headphone monitor in Audio settings.");return
+        x=self.converted.copy();params=self.params();params["adaptive"]=0
+        def task():
+            engine=Voice();y=np.concatenate([engine.process(x[i:i+BLOCK],params) for i in range(0,len(x),BLOCK)])
+            with sd.OutputStream(device=dev,samplerate=RATE,channels=1,dtype="float32") as s:s.write(y.reshape(-1,1))
+        self.work(task,"Playing AI result with manual post-effects…")
     def analyze(self):
         files,_=QFileDialog.getOpenFileNames(self,"Reference speech","","Audio (*.wav *.flac *.ogg *.mp3);;All files (*)")
         if files:
@@ -257,17 +299,23 @@ class Editor(QDialog):
             if not name or "/" in name:raise ValueError("Enter a preset name, not a path.")
             if dest in self.main.lib.all() and dest!=self.key:
                 if QMessageBox.question(self,"Replace preset?",dest)!=QMessageBox.StandardButton.Yes:return
-            self.meta.update(tags=[t.strip() for t in self.tags.text().split(",") if t.strip()],description=self.desc.toPlainText())
+            self.meta.update(tags=[t.strip() for t in self.tags.text().split(",") if t.strip()],description=self.desc.toPlainText(),engine="seed" if self.engine.currentIndex()==1 else "dsp",seed_steps=int(self.steps.currentText()))
+            if self.engine.currentIndex()==1:self.seed_path()
             self.main.lib.save(dest,self.params(),self.meta);self.main.folder=folder;self.main.selected=dest;self.accept()
         except Exception as e:self.status.setText(str(e))
 
 class Main(QMainWindow):
     def __init__(self,lib=None,smoke=False):
         super().__init__();self.lib=lib or Library();self.audio=Audio();self.remote=None;self.folder="";self.selected="Natural";self.active="Natural";self.smoke=smoke
-        self.setWindowTitle("Revoicer  |  NPC Voice Library  |  v0.4");self.resize(1440,900);self.setMinimumSize(900,600)
+        self.seed_config=self.lib.root/"seed_settings.json";self.seed_busy=False;self.last_seed_stats={};self.seed_bridge=Bridge(self);self.seed_bridge.done.connect(self.seed_setup_finished)
+        default=Path("D:/RevoicerAI") if Path("D:/").exists() else self.lib.root/"AI"
+        try:default=Path(json.loads(self.seed_config.read_text(encoding="utf8"))["path"])
+        except (OSError,ValueError,KeyError,TypeError):pass
+        self.seed=SeedRuntime(default)
+        self.setWindowTitle("Revoicer  |  NPC Voice Library  |  v0.5");self.resize(1440,900);self.setMinimumSize(900,600)
         root=QWidget();self.setCentralWidget(root);outer=QVBoxLayout(root);outer.setContentsMargins(15,12,15,12);outer.setSpacing(12)
         header=QHBoxLayout();outer.addLayout(header);header.addWidget(label("REVOICER","brand"));header.addWidget(label("  /  NPC Voice Library","muted"));header.addStretch()
-        self.active_label=label("Active: Natural");header.addWidget(self.active_label);self.start=button("Start audio",self.toggle,"primary");header.addWidget(self.start);header.addWidget(button("Natural voice",self.bypass));header.addWidget(button("Audio settings",self.settings));header.addWidget(button("Phone remote",self.phone))
+        self.active_label=label("Active: Natural");header.addWidget(self.active_label);self.start=button("Start audio",self.toggle,"primary");header.addWidget(self.start);header.addWidget(button("Natural voice",self.bypass));header.addWidget(button("Audio settings",self.settings));header.addWidget(button("Phone remote",self.phone));header.addWidget(button("Seed-VC setup",self.seed_setup,"violet"))
         bar=QHBoxLayout();outer.addLayout(bar);self.search=QLineEdit();self.search.setPlaceholderText("Search voices, folders or tags…");self.search.textChanged.connect(self.grid);bar.addWidget(self.search,1)
         self.sort=QComboBox();self.sort.addItems(["Name","Favorites first"]);self.sort.currentIndexChanged.connect(self.grid);bar.addWidget(self.sort)
         bar.addWidget(button("New folder",self.new_folder));bar.addWidget(button("New preset",lambda:self.edit(None),"primary"))
@@ -275,11 +323,11 @@ class Main(QMainWindow):
         left,l=panel();l.addWidget(label("Library","heading"));self.tree=QTreeWidget();self.tree.setHeaderHidden(True);self.tree.itemSelectionChanged.connect(self.folder_changed);l.addWidget(self.tree,1);l.addWidget(button("Delete empty folder",self.delete_folder));split.addWidget(left)
         middle,m=panel();self.title=label("Voice Library","heading");m.addWidget(self.title)
         self.cards=QListWidget();self.cards.setViewMode(QListWidget.ViewMode.IconMode);self.cards.setResizeMode(QListWidget.ResizeMode.Adjust);self.cards.setMovement(QListWidget.Movement.Static);self.cards.setWrapping(True);self.cards.setUniformItemSizes(True);self.cards.setIconSize(QSize(184,112));self.cards.setGridSize(QSize(208,166));self.cards.setWordWrap(True);self.cards.setSpacing(5);self.cards.setSelectionMode(QAbstractItemView.SelectionMode.SingleSelection)
-        self.cards.currentItemChanged.connect(self.card_selected);self.cards.itemDoubleClicked.connect(lambda item:self.activate(item.data(Qt.ItemDataRole.UserRole)));m.addWidget(self.cards,1);split.addWidget(middle)
+        self.cards.currentItemChanged.connect(self.card_selected);self.cards.itemDoubleClicked.connect(lambda item:self.activate_ui(item.data(Qt.ItemDataRole.UserRole)));m.addWidget(self.cards,1);split.addWidget(middle)
         right,r=panel();self.preview=QLabel();self.preview.setAlignment(Qt.AlignmentFlag.AlignCenter);self.preview.setMinimumHeight(170);r.addWidget(self.preview)
         self.detail=label("Natural","heading");self.detail.setWordWrap(True);r.addWidget(self.detail);self.path=label("","muted");self.path.setWordWrap(True);r.addWidget(self.path)
         self.tags=label("","muted");self.tags.setWordWrap(True);r.addWidget(self.tags);self.description=label();self.description.setWordWrap(True);r.addWidget(self.description)
-        r.addWidget(button("Activate voice",lambda:self.activate(self.selected),"primary"));r.addWidget(button("Edit preset / duplicate",lambda:self.edit(self.selected)));r.addWidget(button("Adaptive match / preview",lambda:self.edit(self.selected),"violet"));self.fav=button("Add to favorites",self.favorite);r.addWidget(self.fav)
+        r.addWidget(button("Activate voice",lambda:self.activate_ui(self.selected),"primary"));r.addWidget(button("Edit preset / duplicate",lambda:self.edit(self.selected)));r.addWidget(button("Adaptive match / preview",lambda:self.edit(self.selected),"violet"));r.addWidget(button("Open Seed-VC live",self.seed_live,"violet"));self.fav=button("Add to favorites",self.favorite);r.addWidget(self.fav)
         r.addWidget(button("Move / rename preset",self.move));r.addWidget(button("Delete preset",self.delete));r.addStretch();split.addWidget(right);split.setSizes([250,850,310]);split.setStretchFactor(1,1)
         foot=QHBoxLayout();outer.addLayout(foot);self.status=label("Stopped","muted");foot.addWidget(self.status,1)
         self.meters=[]
@@ -329,10 +377,58 @@ class Main(QMainWindow):
     def details(self):
         k=self.selected
         if not k:self.preview.clear();self.detail.setText("Empty folder");self.path.setText("");self.tags.setText("");self.description.setText("Create a preset to get started.");return
-        info=self.lib.info(k);self.preview.setPixmap(art(k,self.lib,260,170));self.detail.setText(k.rsplit("/",1)[-1]);self.path.setText(k.rpartition("/")[0] or ("Built-in voice" if k in PRESETS else "Voice Library"));self.tags.setText("  •  ".join(info.get("tags",[])));self.description.setText(info.get("description","") or ("Adaptive voice profile" if self.lib.all()[k].get("adaptive",0)>0 else "Manual voice preset"));self.fav.setText("Remove from favorites" if info.get("favorite") else "Add to favorites")
+        info=self.lib.info(k);self.preview.setPixmap(art(k,self.lib,260,170));self.detail.setText(k.rsplit("/",1)[-1]);self.path.setText(k.rpartition("/")[0] or ("Built-in voice" if k in PRESETS else "Voice Library"));self.tags.setText("  •  ".join(info.get("tags",[])));self.description.setText(info.get("description","") or ("Seed-VC local AI preset" if info.get("engine")=="seed" else "Adaptive voice profile" if self.lib.all()[k].get("adaptive",0)>0 else "Manual voice preset"));self.fav.setText("Remove from favorites" if info.get("favorite") else "Add to favorites")
+    def seed_setup(self):
+        if self.seed_busy:self.error("Setup is already running. See "+str(self.seed.log));return
+        if self.seed.live and self.seed.live.poll() is None:self.error("Close the live AI window first.");return
+        path=QFileDialog.getExistingDirectory(self,"Select AI installation folder (prefer D:)",str(self.seed.root.parent))
+        if not path:return
+        dest=Path(path)
+        if dest.name.lower()!="revoicerai":dest=dest/"RevoicerAI"
+        if QMessageBox.question(self,"Install local AI",f"Install Seed-VC Tiny and CUDA PyTorch into {dest}? Several GB of downloads, Python 3.10 x64 required. No audio is uploaded.")!=QMessageBox.StandardButton.Yes:return
+        self.seed=SeedRuntime(dest);self.seed_config.write_text(json.dumps({"path":str(dest)}),encoding="utf8");self.seed_busy=True
+        def run():
+            try:self.seed_bridge.done.emit(self.seed.install(),"")
+            except Exception as e:self.seed_bridge.done.emit(None,str(e))
+        threading.Thread(target=run,daemon=True).start()
+        QMessageBox.information(self,"Installing local AI",f"Setup running. Log: {self.seed.log}. Keep Revoicer open until the result appears.")
+    def seed_setup_finished(self,result,error):
+        self.seed_busy=False
+        if error:self.error(error)
+        else:QMessageBox.information(self,"Seed-VC installed",str(result))
+    def seed_live(self):
+        k=self.selected
+        if not k:return
+        info=self.lib.info(k)
+        if info.get("engine")!="seed":self.error("Edit this preset, select Seed-VC and choose a reference first.");return
+        name=info.get("seed_reference","")
+        if not name or Path(name).name!=name:self.error("Missing reference");return
+        ref=self.lib.root/"references"/name
+        if not ref.is_file():self.error("Missing reference");return
+        if self.seed_busy:self.error("Setup in progress.");return
+        if not self.seed.ready():self.error("Install Seed-VC first.");return
+        if QMessageBox.question(self,"Experimental live AI","This launches the upstream Seed-VC live window. Confirm microphone and CABLE Input there before pressing Start. Manual post-effects and phone switching are not available in this mode. Stop Revoicer audio first?")!=QMessageBox.StandardButton.Yes:return
+        try:
+            self.audio.stop();self.start.setText("Start audio")
+            src,dst=self.src.currentData(),self.dst.currentData()
+            if src is None or dst is None:raise ValueError("Select microphone and CABLE Input in Audio settings first.")
+            si,di=sd.query_devices(src),sd.query_devices(dst)
+            if si["hostapi"]!=di["hostapi"]:raise ValueError("Select microphone and cable from the same Windows host API.")
+            host=sd.query_hostapis(si["hostapi"])["name"]
+            self.seed.launch_live(ref,info.get("seed_steps",4),.7,host,si["name"],di["name"])
+            self.active_label.setText("AI window: "+k.rsplit("/",1)[-1])
+        except Exception as e:self.error(e)
     def activate(self,k):
+        if k in self.lib.all() and self.lib.info(k).get("engine")=="seed":
+            raise ValueError("Select this AI preset and use Open Seed-VC live.")
+        if self.seed.live and self.seed.live.poll() is None:
+            raise ValueError("Close the Seed-VC live window before switching presets.")
         if k in self.lib.all():self.active=k;self.audio.params=sanitize(self.lib.all()[k]);self.audio.bypass=False;self.active_label.setText("Active: "+k.rsplit("/",1)[-1])
+    def activate_ui(self,k):
+        try:self.activate(k)
+        except ValueError as e:self.error(e)
     def bypass(self):
+        if self.seed.live and self.seed.live.poll() is None:self.error("Stop or close the Seed-VC live window first.");return
         self.audio.bypass=not self.audio.bypass;self.active_label.setText("Active: "+("Natural (bypass)" if self.audio.bypass else self.active.rsplit("/",1)[-1]))
     def edit(self,k):
         editor=Editor(self,k)
@@ -389,6 +485,7 @@ class Main(QMainWindow):
         l.addRow(button("Done",d.accept,"primary"));d.exec()
         for w in (self.src,self.dst,self.mon):w.setParent(self);w.hide()
     def toggle(self):
+        if self.seed.live and self.seed.live.poll() is None:self.error("Close the Seed-VC live window first.");return
         if self.audio.streams:self.audio.stop();self.start.setText("Start audio");return
         try:
             src,dst,mon=self.src.currentData(),self.dst.currentData(),self.mon.currentData()
@@ -403,6 +500,7 @@ class Main(QMainWindow):
             try:self.remote=Remote(ip.strip());QMessageBox.information(self,"Phone remote",f"PC: {ip}:8765\nSession token: {self.remote.token}")
             except Exception as e:self.error(e)
     def tick(self):
+        if self.seed.live and self.seed.live.poll() is not None:self.seed.live=None;self.active_label.setText("Active: "+self.active.rsplit("/",1)[-1])
         for m,v in zip(self.meters,[self.audio.level,self.audio.output_level]):m.setValue(int(max(0,min(60,v+60))))
         self.status.setText("Audio error: "+self.audio.error if self.audio.error else (f"Live  /  interruptions: {self.audio.drops}" if self.audio.streams else "Stopped")+("  /  Phone connected" if self.remote else ""))
         if not self.remote:return
@@ -411,6 +509,7 @@ class Main(QMainWindow):
             except queue.Empty:break
             if not f.set_running_or_notify_cancel():continue
             try:
+                if self.seed.live and self.seed.live.poll() is None and path in ("/activate","/apply","/bypass"):raise ValueError("Close Seed-VC live window first")
                 if path=="/presets":res={"presets":{k:sanitize(v) for k,v in self.lib.all().items()}}
                 elif path=="/bypass":self.audio.bypass=True;self.active_label.setText("Active: Natural (bypass)");res={"message":"Natural voice bypass enabled"}
                 elif path=="/activate":
@@ -426,6 +525,8 @@ class Main(QMainWindow):
                 f.set_result(res)
             except Exception as e:f.set_exception(e)
     def closeEvent(self,event):
+        if self.seed_busy:self.error("Wait for Seed-VC setup to finish before closing.");event.ignore();return
+        self.seed.stop_live()
         if self.remote:self.remote.stop()
         self.audio.stop();event.accept()
 
