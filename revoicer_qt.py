@@ -4,7 +4,7 @@ from pathlib import Path
 import numpy as np
 import sounddevice as sd
 from PySide6.QtCore import Qt, QTimer, QSize, Signal, QObject
-from PySide6.QtGui import QPixmap, QPainter, QColor, QLinearGradient, QFont, QIcon, QImageReader
+from PySide6.QtGui import QPixmap, QPainter, QColor, QLinearGradient, QFont, QIcon, QImageReader, QShortcut, QKeySequence
 from PySide6.QtWidgets import (QApplication,QMainWindow,QWidget,QFrame,QLabel,QPushButton,QToolButton,
  QHBoxLayout,QVBoxLayout,QGridLayout,QFormLayout,QTreeWidget,QTreeWidgetItem,QListWidget,QListWidgetItem,
  QLineEdit,QComboBox,QProgressBar,QSplitter,QDialog,QDialogButtonBox,QFileDialog,QInputDialog,
@@ -178,32 +178,38 @@ class Bridge(QObject):
     done=Signal(object,str)
 class Editor(QDialog):
     def __init__(self,main,key=None):
-        super().__init__(main);self.main=main;self.key=key;self.setWindowTitle("Voice Workshop");self.resize(800,780)
+        super().__init__(main);self.main=main;self.key=key;self.setWindowTitle("Voice Workshop")
         self.data=sanitize(main.lib.all().get(key,{}));self.meta=main.lib.info(key).copy();self.sample=None;self.busy=False;self.converted=None
         self.bridge=Bridge(self);self.bridge.done.connect(self.completed)
-        root=QVBoxLayout(self);root.addWidget(label("Preset Workshop","heading"))
-        form=QFormLayout();root.addLayout(form)
+        outer=QVBoxLayout(self);outer.setContentsMargins(10,10,10,10);outer.setSpacing(6)
+        self.scroll=QScrollArea();self.scroll.setWidgetResizable(True);self.scroll.setMinimumSize(0,0);self.scroll.setSizePolicy(QSizePolicy.Policy.Ignored,QSizePolicy.Policy.Ignored);outer.addWidget(self.scroll,1)
+        inner=QWidget();self.scroll.setWidget(inner);root=QVBoxLayout(inner);root.addWidget(label("Preset Workshop","heading"))
+        form=QFormLayout();form.setRowWrapPolicy(QFormLayout.RowWrapPolicy.WrapLongRows);root.addLayout(form)
         self.name=QLineEdit((key.rsplit("/",1)[-1]+(" copy" if key in PRESETS else "")) if key else "")
         self.folder=QLineEdit(key.rpartition("/")[0] if key else main.folder);self.tags=QLineEdit(", ".join(self.meta.get("tags",[])));self.desc=QTextEdit(self.meta.get("description",""));self.desc.setMaximumHeight(75)
         form.addRow("Preset name",self.name);form.addRow("Folder path",self.folder);form.addRow("Tags (comma separated)",self.tags);form.addRow("Description",self.desc)
         self.engine=QComboBox();self.engine.addItems(["Manual / Adaptive DSP","Seed-VC Tiny (local AI)"]);self.engine.setCurrentIndex(1 if self.meta.get("engine")=="seed" else 0);form.addRow("Processing engine",self.engine)
         self.steps=QComboBox();self.steps.addItems([str(i) for i in range(4,11)]);self.steps.setCurrentText(str(self.meta.get("seed_steps",4)));form.addRow("AI diffusion steps",self.steps)
         self.ref_status=label("AI reference: "+str(self.meta.get("seed_reference","None")),"muted");self.ref_status.setWordWrap(True);root.addWidget(self.ref_status)
-        refrow=QHBoxLayout();root.addLayout(refrow);refrow.addWidget(button("Choose AI reference",self.seed_reference,"violet"));refrow.addWidget(button("Convert / benchmark AI",self.seed_test,"primary"));refrow.addWidget(button("Play AI result",self.seed_play))
-        row=QHBoxLayout();root.addLayout(row)
+        refrow=QVBoxLayout();root.addLayout(refrow);refrow.addWidget(button("Choose AI reference",self.seed_reference,"violet"));refrow.addWidget(button("Convert / benchmark AI",self.seed_test,"primary"));refrow.addWidget(button("Play AI result",self.seed_play))
+        row=QVBoxLayout();root.addLayout(row)
         self.picture=QLabel();self.picture.setPixmap(art(key or "",main.lib,144,86));row.addWidget(self.picture)
         row.addWidget(button("Choose portrait",self.choose_image));row.addWidget(button("Import reference audio",self.analyze,"violet"));row.addStretch()
-        audition=QHBoxLayout();root.addLayout(audition)
+        audition=QVBoxLayout();root.addLayout(audition)
         audition.addWidget(button("Record 5s",self.record));audition.addWidget(button("Play original",lambda:self.play(False)));audition.addWidget(button("Play processed",lambda:self.play(True)))
-        self.status=label("Private editing — save and activate to go live.","muted");self.status.setWordWrap(True);root.addWidget(self.status)
-        scroll=QScrollArea();scroll.setWidgetResizable(True);root.addWidget(scroll,1);inner=QWidget();scroll.setWidget(inner);rows=QGridLayout(inner);self.spins={}
+        self.status=label("Private editing — save and activate to go live.","muted");self.status.setWordWrap(True);self.status.setMaximumHeight(52);self.status.setToolTip(self.status.text());outer.addWidget(self.status)
+        rows=QGridLayout();root.addLayout(rows);rows.setColumnStretch(1,1);self.spins={}
         for i,(k,title,lo,hi,step) in enumerate(CONTROLS+ADAPTIVE_CONTROLS):
             spin=QDoubleSpinBox();spin.setRange(lo,hi);spin.setSingleStep(step);spin.setDecimals(1 if step<1 else 0);spin.setValue(self.data[k]);self.spins[k]=spin
             slider=QSlider(Qt.Orientation.Horizontal);slider.setRange(0,round((hi-lo)/step));slider.setValue(round((spin.value()-lo)/step))
             slider.valueChanged.connect(lambda x,s=spin,l=lo,d=step:s.setValue(l+x*d))
             spin.valueChanged.connect(lambda x,s=slider,l=lo,d=step:s.setValue(round((x-l)/d)))
             rows.addWidget(label(title),i,0);rows.addWidget(slider,i,1);rows.addWidget(spin,i,2)
-        actions=QHBoxLayout();root.addLayout(actions);actions.addStretch();actions.addWidget(button("Cancel",self.reject));actions.addWidget(button("Save preset",self.save,"primary"))
+        actions=QHBoxLayout();outer.addLayout(actions);actions.addStretch();actions.addWidget(button("Cancel",self.reject));self.save_button=button("Save preset",self.save,"primary");actions.addWidget(self.save_button)
+        self.save_shortcut=QShortcut(QKeySequence("Ctrl+S"),self);self.save_shortcut.activated.connect(self.save)
+        screen=main.screen() or QApplication.primaryScreen();available=screen.availableGeometry()
+        self.setMinimumSize(0,0);self.resize(min(800,max(260,available.width()-40)),min(780,max(180,available.height()-70)))
+        self.move(available.center()-self.rect().center())
     def params(self):return sanitize({k:s.value() for k,s in self.spins.items()})
     def choose_image(self):
         path,_=QFileDialog.getOpenFileName(self,"Choose portrait","","Images (*.png *.jpg *.jpeg *.webp *.bmp)")
@@ -223,7 +229,7 @@ class Editor(QDialog):
         threading.Thread(target=run,daemon=True).start()
     def completed(self,result,error):
         self.busy=False
-        if error:self.status.setText(error);return
+        if error:self.status.setText(error);self.status.setToolTip(error);return
         if isinstance(result,dict):
             for k,v in result.items():
                 if k in self.spins:self.spins[k].setValue(v)
@@ -231,7 +237,7 @@ class Editor(QDialog):
         elif isinstance(result,tuple) and len(result)==2:
             self.converted,stats=result
             self.status.setText(f"AI conversion complete. RTF: {stats.get('rtf','unknown')} | GPU allocated: {stats.get('peak_mib','?')} MiB, reserved: {stats.get('reserved_mib','?')} / {stats.get('total_mib','?')} MiB. RTF < 1 is faster than audio duration; streaming still needs testing.")
-            self.main.last_seed_stats=stats
+            self.status.setToolTip(self.status.text());self.main.last_seed_stats=stats
         elif isinstance(result,Path):
             self.meta["seed_reference"]=result.name;self.engine.setCurrentIndex(1);self.ref_status.setText("AI reference: "+result.name);self.status.setText("Reference clip extracted. Listen/test with recorded speech.")
         elif isinstance(result,np.ndarray):self.sample=result;self.converted=None;self.status.setText("Voice sample recorded.")
@@ -302,17 +308,55 @@ class Editor(QDialog):
             self.meta.update(tags=[t.strip() for t in self.tags.text().split(",") if t.strip()],description=self.desc.toPlainText(),engine="seed" if self.engine.currentIndex()==1 else "dsp",seed_steps=int(self.steps.currentText()))
             if self.engine.currentIndex()==1:self.seed_path()
             self.main.lib.save(dest,self.params(),self.meta);self.main.folder=folder;self.main.selected=dest;self.accept()
-        except Exception as e:self.status.setText(str(e))
+        except Exception as e:self.status.setText(str(e));self.status.setToolTip(str(e))
+
+class SetupProgress(QDialog):
+    def __init__(self,main,runtime):
+        super().__init__(main);self.main=main;self.runtime=runtime;self.finished=False;self.setWindowTitle("Seed-VC setup");self.setModal(False)
+        l=QVBoxLayout(self);l.addWidget(label("Installing local AI","heading"));self.stage=label("Preparing setup");self.stage.setWordWrap(True);l.addWidget(self.stage)
+        self.bar=QProgressBar();self.bar.setRange(0,6);self.bar.setFormat("%v / %m stages");self.bar.setStyleSheet("QProgressBar {max-height:24px;min-height:22px;text-align:center;}");l.addWidget(self.bar)
+        self.activity=QProgressBar();self.activity.setRange(0,0);self.activity.setStyleSheet("QProgressBar {max-height:6px;}");l.addWidget(self.activity)
+        self.note=label("Stage count, not total download percentage. PyTorch may take a while.","muted");self.note.setWordWrap(True);l.addWidget(self.note)
+        self.output=QTextEdit();self.output.setReadOnly(True);self.output.document().setMaximumBlockCount(180);self.output.setSizePolicy(QSizePolicy.Policy.Ignored,QSizePolicy.Policy.Ignored);l.addWidget(self.output,1)
+        row=QHBoxLayout();l.addLayout(row);self.cancel_btn=button("Cancel setup",self.cancel);row.addWidget(self.cancel_btn);row.addStretch();row.addWidget(button("Hide",self.hide))
+        self.timer=QTimer(self);self.timer.timeout.connect(self.refresh);self.timer.start(750)
+        self.last_log=None;screen=main.screen() or QApplication.primaryScreen();g=screen.availableGeometry();self.resize(min(700,max(260,g.width()-40)),min(500,max(180,g.height()-70)))
+        self.refresh()
+    def refresh(self):
+        r=self.runtime
+        if not self.finished:
+            self.bar.setValue(max(0,r.stage-1));self.stage.setText("Cancelling setup…" if r.cancel_event.is_set() else f"Stage {r.stage} of 6: {r.stage_text}")
+            if r.download_fraction is not None:self.activity.setRange(0,100);self.activity.setValue(round(r.download_fraction*100))
+            else:self.activity.setRange(0,0)
+        try:
+            with r.log.open("rb") as f:
+                f.seek(0,2);f.seek(max(0,f.tell()-18000));txt=f.read().decode("utf8",errors="replace")
+            if txt!=self.last_log:
+                self.last_log=txt;self.output.setPlainText(txt.replace("\r","\n"));self.output.verticalScrollBar().setValue(self.output.verticalScrollBar().maximum())
+        except OSError:pass
+    def cancelling(self):
+        self.cancel_btn.setEnabled(False);self.stage.setText("Cancelling setup…")
+    def cancel(self):
+        if self.finished:self.close();return
+        self.runtime.cancel();self.cancelling()
+    def finish(self,result,error):
+        self.finished=True;self.refresh();self.timer.stop();self.activity.hide();self.cancel_btn.setEnabled(True);self.cancel_btn.setText("Close")
+        if error:self.stage.setText("Setup cancelled." if self.runtime.cancel_event.is_set() else "Setup failed.");self.note.setText(error)
+        else:self.bar.setValue(6);self.stage.setText("Setup complete");self.note.setText(str(result))
+        self.show()
+    def closeEvent(self,event):
+        if not self.finished:self.hide();event.ignore()
+        else:event.accept()
 
 class Main(QMainWindow):
     def __init__(self,lib=None,smoke=False):
         super().__init__();self.lib=lib or Library();self.audio=Audio();self.remote=None;self.folder="";self.selected="Natural";self.active="Natural";self.smoke=smoke
-        self.seed_config=self.lib.root/"seed_settings.json";self.seed_busy=False;self.last_seed_stats={};self.seed_bridge=Bridge(self);self.seed_bridge.done.connect(self.seed_setup_finished)
+        self.seed_config=self.lib.root/"seed_settings.json";self.seed_busy=False;self.seed_dialog=None;self.seed_close_requested=False;self.last_seed_stats={};self.seed_bridge=Bridge(self);self.seed_bridge.done.connect(self.seed_setup_finished)
         default=Path("D:/RevoicerAI") if Path("D:/").exists() else self.lib.root/"AI"
         try:default=Path(json.loads(self.seed_config.read_text(encoding="utf8"))["path"])
         except (OSError,ValueError,KeyError,TypeError):pass
         self.seed=SeedRuntime(default)
-        self.setWindowTitle("Revoicer  |  NPC Voice Library  |  v0.5");self.resize(1440,900);self.setMinimumSize(900,600)
+        self.setWindowTitle("Revoicer  |  NPC Voice Library  |  v0.5.1");self.resize(1440,900);self.setMinimumSize(900,600)
         root=QWidget();self.setCentralWidget(root);outer=QVBoxLayout(root);outer.setContentsMargins(15,12,15,12);outer.setSpacing(12)
         header=QHBoxLayout();outer.addLayout(header);header.addWidget(label("REVOICER","brand"));header.addWidget(label("  /  NPC Voice Library","muted"));header.addStretch()
         self.active_label=label("Active: Natural");header.addWidget(self.active_label);self.start=button("Start audio",self.toggle,"primary");header.addWidget(self.start);header.addWidget(button("Natural voice",self.bypass));header.addWidget(button("Audio settings",self.settings));header.addWidget(button("Phone remote",self.phone));header.addWidget(button("Seed-VC setup",self.seed_setup,"violet"))
@@ -379,7 +423,9 @@ class Main(QMainWindow):
         if not k:self.preview.clear();self.detail.setText("Empty folder");self.path.setText("");self.tags.setText("");self.description.setText("Create a preset to get started.");return
         info=self.lib.info(k);self.preview.setPixmap(art(k,self.lib,260,170));self.detail.setText(k.rsplit("/",1)[-1]);self.path.setText(k.rpartition("/")[0] or ("Built-in voice" if k in PRESETS else "Voice Library"));self.tags.setText("  •  ".join(info.get("tags",[])));self.description.setText(info.get("description","") or ("Seed-VC local AI preset" if info.get("engine")=="seed" else "Adaptive voice profile" if self.lib.all()[k].get("adaptive",0)>0 else "Manual voice preset"));self.fav.setText("Remove from favorites" if info.get("favorite") else "Add to favorites")
     def seed_setup(self):
-        if self.seed_busy:self.error("Setup is already running. See "+str(self.seed.log));return
+        if self.seed_busy:
+            if self.seed_dialog:self.seed_dialog.show();self.seed_dialog.raise_();self.seed_dialog.activateWindow()
+            return
         if self.seed.live and self.seed.live.poll() is None:self.error("Close the live AI window first.");return
         path=QFileDialog.getExistingDirectory(self,"Select AI installation folder (prefer D:)",str(self.seed.root.parent))
         if not path:return
@@ -390,12 +436,12 @@ class Main(QMainWindow):
         def run():
             try:self.seed_bridge.done.emit(self.seed.install(),"")
             except Exception as e:self.seed_bridge.done.emit(None,str(e))
+        self.seed_dialog=SetupProgress(self,self.seed);self.seed_dialog.show()
         threading.Thread(target=run,daemon=True).start()
-        QMessageBox.information(self,"Installing local AI",f"Setup running. Log: {self.seed.log}. Keep Revoicer open until the result appears.")
     def seed_setup_finished(self,result,error):
         self.seed_busy=False
-        if error:self.error(error)
-        else:QMessageBox.information(self,"Seed-VC installed",str(result))
+        if self.seed_dialog:self.seed_dialog.finish(result,error)
+        if self.seed_close_requested:QTimer.singleShot(0,self.close)
     def seed_live(self):
         k=self.selected
         if not k:return
@@ -525,7 +571,12 @@ class Main(QMainWindow):
                 f.set_result(res)
             except Exception as e:f.set_exception(e)
     def closeEvent(self,event):
-        if self.seed_busy:self.error("Wait for Seed-VC setup to finish before closing.");event.ignore();return
+        if self.seed_busy:
+            event.ignore()
+            if QMessageBox.question(self,"Cancel setup and exit?","Stop the installer and close Revoicer? Already installed packages and caches will be kept.")==QMessageBox.StandardButton.Yes:
+                self.seed_close_requested=True;self.seed.cancel()
+                if self.seed_dialog:self.seed_dialog.cancelling()
+            return
         self.seed.stop_live()
         if self.remote:self.remote.stop()
         self.audio.stop();event.accept()
