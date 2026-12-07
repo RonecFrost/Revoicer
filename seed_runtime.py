@@ -55,6 +55,7 @@ class SeedRuntime:
             env.pop(key,None)
         env["HF_HOME"]=str(self.root/"hf-cache")
         env["HF_HUB_DISABLE_TELEMETRY"]="1"
+        env["MODELSCOPE_CACHE"]=str(self.root/"modelscope-cache")
         env["PYTHONUTF8"]="1"
         env["PIP_CACHE_DIR"]=str(self.root/"pip-cache")
         env["TEMP"]=env["TMP"]=str(self.root/"tmp")
@@ -90,7 +91,7 @@ class SeedRuntime:
         self.run([self.python,"-m","pip","install","torch==2.4.0","torchvision==0.19.0","torchaudio==2.4.0","--index-url","https://download.pytorch.org/whl/cu121"])
         self.run([self.python,"-m","pip","install",*DEPS])
         (self.code/"revoicer_worker.py").write_text(WORKER,encoding="utf8")
-        self.run([self.python,"-c","import torch, inference; print(torch.__version__,torch.cuda.is_available()); assert torch.cuda.is_available(), 'CUDA not available'; print(torch.cuda.get_device_name(0))"],self.code)
+        self.run([self.python,"-c","import torch, inference; print(torch.__version__,torch.cuda.is_available()); assert torch.cuda.is_available(), 'CUDA not available'; print(torch.cuda.get_device_name(0)); print((torch.ones(16,device='cuda',dtype=torch.float16)*2).sum().item())"],self.code)
         self.marker.write_text(json.dumps({"revision":REV}),encoding="utf8")
         return f"Installed on {self.root}. Model weights download on first conversion."
     def convert(self,sample,reference,steps=4):
