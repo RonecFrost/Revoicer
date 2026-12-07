@@ -1,7 +1,7 @@
 import unittest
 from remote import Remote
 import numpy as np
-from voice import Voice, RATE, BLOCK, DEFAULT, PRESETS, sanitize
+from voice import Voice, RATE, BLOCK, DEFAULT, PRESETS, sanitize, EXTRA_CONTROLS
 
 class EffectsTest(unittest.TestCase):
     def test_natural_and_bypass(self):
@@ -29,6 +29,16 @@ class EffectsTest(unittest.TestCase):
             spectrum=np.abs(np.fft.rfft(y*np.hanning(len(y))))
             peak=np.argmax(spectrum)*RATE/len(y)
             self.assertLess(abs(peak-expected),30)
+    def test_extra_effects(self):
+        t=np.arange(BLOCK*90)/RATE
+        x=(.18*np.sin(2*np.pi*220*t)+.04*np.sin(2*np.pi*4700*t)).astype(np.float32)
+        for key,_,lo,hi,_ in EXTRA_CONTROLS:
+            if key in ("tremolo_hz","vibrato_hz"):continue
+            engine=Voice();p=sanitize({key:lo if key=="lowpass" else hi})
+            y=np.concatenate([engine.process(x[i:i+BLOCK],p) for i in range(0,len(x),BLOCK)])
+            self.assertTrue(np.isfinite(y).all(),key)
+            self.assertEqual(y.shape,x.shape,key)
+            self.assertGreater(np.max(np.abs(y-x)),.001,key)
     def test_validation(self):
         p=sanitize({"pitch":500,"echo":float("nan"),"gain":"bad"})
         self.assertEqual(p["pitch"],12)
