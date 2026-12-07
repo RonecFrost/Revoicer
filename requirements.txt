@@ -2,3 +2,4 @@ numpy==2.2.6
 scipy==1.15.3
 sounddevice==0.5.1
 pyinstaller==6.13.0
+soundfile==0.13.1
