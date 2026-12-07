@@ -49,12 +49,12 @@ class SeedRuntime:
         self.log=self.root/"revoicer-seed.log"
         self.live=None
         self.cancel_event=threading.Event()
-        self.stage=0;self.stage_text="Preparing setup";self.download_fraction=None
+        self.stage=0;self.stage_text="Preparing setup";self.download_fraction=None;self.transfer=None;self.last_progress=None
     def cancel(self):self.cancel_event.set()
     def check_cancel(self):
         if self.cancel_event.is_set():raise InterruptedError("Setup cancelled. Retry to reuse installed packages and caches.")
     def progress(self,stage,message):
-        self.check_cancel();self.stage=stage;self.stage_text=message;self.download_fraction=None
+        self.check_cancel();self.stage=stage;self.stage_text=message;self.download_fraction=None;self.transfer=None;self.last_progress=None
         self.root.mkdir(parents=True,exist_ok=True)
         with self.log.open("a",encoding="utf8") as f:f.write("\n[Setup] "+message+"\n")
     def env(self):
@@ -66,6 +66,7 @@ class SeedRuntime:
         env["HF_HUB_DISABLE_TELEMETRY"]="1"
         env["MODELSCOPE_CACHE"]=str(self.root/"modelscope-cache")
         env["PYTHONUTF8"]="1"
+        env["PYTHONUNBUFFERED"]="1"
         env["PIP_CACHE_DIR"]=str(self.root/"pip-cache")
         env["TEMP"]=env["TMP"]=str(self.root/"tmp")
         (self.root/"tmp").mkdir(parents=True,exist_ok=True)
@@ -75,15 +76,30 @@ class SeedRuntime:
         self.root.mkdir(parents=True,exist_ok=True)
         with self.log.open("ab") as f:
             f.write(("\n> "+str(cmd)+"\n").encode());f.flush()
-            p=subprocess.Popen([str(x) for x in cmd],cwd=cwd or self.root,env=self.env(),stdout=f,stderr=subprocess.STDOUT,creationflags=flags())
+            p=subprocess.Popen([str(x) for x in cmd],cwd=cwd or self.root,env=self.env(),stdout=subprocess.PIPE,stderr=subprocess.STDOUT,creationflags=flags())
+            def read_output():
+                for line in iter(p.stdout.readline,b""):
+                    f.write(line);f.flush()
+                    m=re.search(rb"Progress (\d+) of (\d+)",line)
+                    if m:
+                        current,total=map(int,m.groups());now=time.monotonic()
+                        prev=self.last_progress
+                        speed=(current-prev[0])/(now-prev[2]) if prev and prev[1]==total and current>=prev[0] and now>prev[2] else 0
+                        self.last_progress=(current,total,now)
+                        self.transfer=(current,total,speed,now)
+                        self.download_fraction=min(1.,current/total) if total else None
+                    elif b"Downloading " in line or b"Installing collected packages" in line:
+                        self.transfer=None;self.last_progress=None;self.download_fraction=None
+            reader=threading.Thread(target=read_output,daemon=True);reader.start()
             while p.poll() is None:
                 if self.cancel_event.wait(.2):
                     if os.name=="nt":
                         try:subprocess.run(["taskkill","/PID",str(p.pid),"/T","/F"],stdout=subprocess.DEVNULL,stderr=subprocess.DEVNULL,creationflags=flags(),timeout=10)
                         except (OSError,subprocess.TimeoutExpired):pass
                     if p.poll() is None:p.kill()
-                    p.wait()
+                    p.wait();reader.join(timeout=3)
                     self.check_cancel()
+            reader.join(timeout=3)
         self.check_cancel()
         if p.returncode:raise RuntimeError(f"Seed-VC command failed ({p.returncode}). See {self.log}")
     def ready(self):
@@ -119,9 +135,9 @@ class SeedRuntime:
         self.progress(3,"Updating pip")
         self.run([self.python,"-m","pip","install","--upgrade","pip"])
         self.progress(4,"Installing CUDA PyTorch (large download)")
-        self.run([self.python,"-m","pip","install","torch==2.4.0","torchvision==0.19.0","torchaudio==2.4.0","--index-url","https://download.pytorch.org/whl/cu121"])
+        self.run([self.python,"-m","pip","install","--progress-bar","raw","--timeout","60","--retries","5","torch==2.4.0","torchvision==0.19.0","torchaudio==2.4.0","--index-url","https://download.pytorch.org/whl/cu121"])
         self.progress(5,"Installing Seed-VC dependencies")
-        self.run([self.python,"-m","pip","install",*DEPS])
+        self.run([self.python,"-m","pip","install","--progress-bar","raw","--timeout","60","--retries","5",*DEPS])
         (self.code/"revoicer_worker.py").write_text(WORKER,encoding="utf8")
         self.progress(6,"Testing Python imports and CUDA GPU")
         self.run([self.python,"-c","import torch, inference; print(torch.__version__,torch.cuda.is_available()); assert torch.cuda.is_available(), 'CUDA not available'; print(torch.cuda.get_device_name(0)); print((torch.ones(16,device='cuda',dtype=torch.float16)*2).sum().item())"],self.code)
