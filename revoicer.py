@@ -5,6 +5,7 @@ from tkinter import ttk, messagebox, simpledialog
 from pathlib import Path
 import numpy as np
 import sounddevice as sd
+from remote import Remote
 from voice import RATE, BLOCK, DEFAULT, CONTROLS, PRESETS, Voice, sanitize
 
 DATA = Path.home()/ "Revoicer"
@@ -86,11 +87,12 @@ class Audio:
 class App:
     def __init__(self,root):
         self.root=root
-        root.title("Revoicer | NPC Voice Workshop v0.1")
+        root.title("Revoicer | NPC Voice Workshop v0.2")
         root.geometry("1020x820")
         root.minsize(760,610)
         root.configure(bg="#151821")
         self.audio=Audio()
+        self.remote=None
         self.custom={}
         try:
             raw=json.loads(FILE.read_text(encoding="utf8"))
@@ -111,7 +113,7 @@ class App:
         style.configure("Horizontal.TProgressbar",background="#55b6a8",troughcolor="#303645")
         base=ttk.Frame(root,padding=18); base.pack(fill="both",expand=True)
         ttk.Label(base,text="REVOICER",style="Title.TLabel").pack(anchor="w")
-        ttk.Label(base,text="NPC voice workshop  /  Local CPU processing  /  v0.1",style="Sub.TLabel").pack(anchor="w",pady=(0,10))
+        ttk.Label(base,text="NPC voice workshop  /  Local CPU processing  /  v0.2",style="Sub.TLabel").pack(anchor="w",pady=(0,10))
         routes=ttk.Frame(base); routes.pack(fill="x")
         self.inbox=ttk.Combobox(routes,state="readonly"); self.outbox=ttk.Combobox(routes,state="readonly"); self.monbox=ttk.Combobox(routes,state="readonly")
         for i,(label,box) in enumerate([("Microphone input",self.inbox),("Discord output (CABLE Input)",self.outbox),("Headphone monitor (optional)",self.monbox)]):
@@ -123,6 +125,7 @@ class App:
         ttk.Button(transport,text="Refresh devices",command=self.refresh).pack(side="left",padx=6)
         self.bypass=tk.BooleanVar()
         ttk.Checkbutton(transport,text="Natural voice bypass",variable=self.bypass,command=self.update_params).pack(side="left",padx=8)
+        ttk.Button(transport,text="Phone remote",command=self.toggle_remote).pack(side="left",padx=6)
         self.status=ttk.Label(transport,text="Stopped",style="Sub.TLabel"); self.status.pack(side="right")
         meters=ttk.Frame(base); meters.pack(fill="x",pady=(0,10))
         self.meters=[]
@@ -225,12 +228,49 @@ class App:
         name=self.list.get(sel[0])
         if name in self.custom and messagebox.askyesno("Delete preset?",name):
             del self.custom[name]; self.persist(); self.populate()
+    def toggle_remote(self):
+        if self.remote:
+            self.remote.stop();self.remote=None
+            messagebox.showinfo("Phone remote","Remote stopped.");return
+        ip=simpledialog.askstring("Phone remote","Enter this PC private IPv4 address (ipconfig). Trusted Wi-Fi only; no port forwarding.",parent=self.root)
+        if not ip:return
+        try:
+            self.remote=Remote(ip.strip())
+            messagebox.showinfo("Phone remote",f"PC: {ip.strip()}:8765\nSession token: {self.remote.token}\n\nEnter both in Revoicer Android. Close this window to enable requests. Click Phone remote again to stop.")
+        except Exception as e:messagebox.showerror("Phone remote",str(e))
+    def remote_tick(self):
+        if not self.remote:return
+        for _ in range(8):
+            try:path,p,f=self.remote.inbox.get_nowait()
+            except queue.Empty:break
+            if not f.set_running_or_notify_cancel():continue
+            try:
+                library={**PRESETS,**self.custom}
+                if path=="/presets":result={"presets":{k:sanitize(v) for k,v in library.items()}}
+                elif path=="/bypass":
+                    self.bypass.set(True);self.update_params();result={"message":"Natural voice bypass enabled"}
+                elif path=="/activate":
+                    name=p.get("name")
+                    if name not in library:raise ValueError("Unknown preset")
+                    self.bypass.set(False);self.load(library[name]);result={"message":"Activated "+name}
+                elif path=="/apply":
+                    self.bypass.set(False);self.load(p);result={"message":"Applied current sliders"}
+                elif path=="/upload":
+                    name=str(p.get("name","")).strip();params=p.get("params")
+                    if not name or len(name)>80 or not isinstance(params,dict):raise ValueError("Invalid preset")
+                    if name in library:raise ValueError("Name already exists; choose a new name")
+                    if len(self.custom)>=500:raise ValueError("Preset library full")
+                    self.custom[name]=sanitize(params);self.persist();self.populate();result={"message":"Uploaded "+name,"presets":{k:sanitize(v) for k,v in {**PRESETS,**self.custom}.items()}}
+                f.set_result(result)
+            except Exception as e:f.set_exception(e)
     def tick(self):
+        self.remote_tick()
         for meter,level in zip(self.meters,[self.audio.level,self.audio.output_level]):
             meter["value"]=max(0,min(60,level+60))
         self.status.configure(text=("Audio error: "+self.audio.error if self.audio.error else f"Live | interruptions: {self.audio.drops}" if self.audio.streams else "Stopped"))
         self.root.after(100,self.tick)
     def close(self):
+        if self.remote:self.remote.stop()
         self.audio.stop(); self.root.destroy()
 
 if __name__=="__main__":
