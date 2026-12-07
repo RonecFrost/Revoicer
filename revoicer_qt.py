@@ -1,5 +1,5 @@
 """Qt preset browser, using the existing Revoicer DSP and LAN controller."""
-import json, sys, threading, queue, hashlib, shutil
+import json, sys, threading, queue, hashlib, shutil, time
 from pathlib import Path
 import numpy as np
 import sounddevice as sd
@@ -179,7 +179,7 @@ class Bridge(QObject):
 class Editor(QDialog):
     def __init__(self,main,key=None):
         super().__init__(main);self.main=main;self.key=key;self.setWindowTitle("Voice Workshop")
-        self.data=sanitize(main.lib.all().get(key,{}));self.meta=main.lib.info(key).copy();self.sample=None;self.busy=False;self.converted=None
+        self.data=sanitize(main.lib.all().get(key,{}));self.meta=main.lib.info(key).copy();self.sample=None;self.busy=False;self.converted=None;self.preview_audio=Audio()
         self.bridge=Bridge(self);self.bridge.done.connect(self.completed)
         outer=QVBoxLayout(self);outer.setContentsMargins(10,10,10,10);outer.setSpacing(6)
         self.scroll=QScrollArea();self.scroll.setWidgetResizable(True);self.scroll.setMinimumSize(0,0);self.scroll.setSizePolicy(QSizePolicy.Policy.Ignored,QSizePolicy.Policy.Ignored);outer.addWidget(self.scroll,1)
@@ -198,18 +198,52 @@ class Editor(QDialog):
         audition=QVBoxLayout();root.addLayout(audition)
         audition.addWidget(button("Record 5s",self.record));audition.addWidget(button("Play original",lambda:self.play(False)));audition.addWidget(button("Play processed",lambda:self.play(True)))
         self.status=label("Private editing — save and activate to go live.","muted");self.status.setWordWrap(True);self.status.setMaximumHeight(52);self.status.setToolTip(self.status.text());outer.addWidget(self.status)
-        rows=QGridLayout();root.addLayout(rows);rows.setColumnStretch(1,1);self.spins={}
+        self.effects_search=QLineEdit();self.effects_search.setPlaceholderText("Search effects: radio, pitch, cave, distortion…");root.addWidget(label("Effects","heading"));root.addWidget(self.effects_search)
+        rows=QGridLayout();root.addLayout(rows);rows.setColumnStretch(1,1);self.spins={};self.effect_rows=[]
         for i,(k,title,lo,hi,step) in enumerate(CONTROLS+ADAPTIVE_CONTROLS):
             spin=QDoubleSpinBox();spin.setRange(lo,hi);spin.setSingleStep(step);spin.setDecimals(1 if step<1 else 0);spin.setValue(self.data[k]);self.spins[k]=spin
             slider=QSlider(Qt.Orientation.Horizontal);slider.setRange(0,round((hi-lo)/step));slider.setValue(round((spin.value()-lo)/step))
             slider.valueChanged.connect(lambda x,s=spin,l=lo,d=step:s.setValue(l+x*d))
             spin.valueChanged.connect(lambda x,s=slider,l=lo,d=step:s.setValue(round((x-l)/d)))
-            rows.addWidget(label(title),i,0);rows.addWidget(slider,i,1);rows.addWidget(spin,i,2)
+            name_label=label(title);rows.addWidget(name_label,i,0);rows.addWidget(slider,i,1);rows.addWidget(spin,i,2)
+            self.effect_rows.append((k,title,name_label,slider,spin));spin.valueChanged.connect(self.preview_changed)
+        self.effects_search.textChanged.connect(self.filter_effects)
+        self.listen_btn=button("Live listen (headphones)",self.toggle_preview,"violet");outer.addWidget(self.listen_btn)
         actions=QHBoxLayout();outer.addLayout(actions);actions.addStretch();actions.addWidget(button("Cancel",self.reject));self.save_button=button("Save preset",self.save,"primary");actions.addWidget(self.save_button)
         self.save_shortcut=QShortcut(QKeySequence("Ctrl+S"),self);self.save_shortcut.activated.connect(self.save)
         screen=main.screen() or QApplication.primaryScreen();available=screen.availableGeometry()
         self.setMinimumSize(0,0);self.resize(min(800,max(260,available.width()-40)),min(780,max(180,available.height()-70)))
         self.move(available.center()-self.rect().center())
+    def filter_effects(self,text):
+        words=text.casefold().split()
+        aliases={"telephone":"radio walkie talkie communication","lowpass":"muffle underwater distant","highpass":"thin filter","crusher":"distortion digital pixel retro","downsample":"distortion digital retro","fuzz":"distortion demon","hardclip":"distortion","whisper":"breath ghost","cave":"reverb echo cavern","metal":"robot metallic","octave_down":"deep bass monster harmony","octave_up":"high harmony","sibilance":"deesser sibilance","phaser":"modulation comb"}
+        for k,title,*widgets in self.effect_rows:
+            hay=(k+" "+title+" "+aliases.get(k,"")).casefold()
+            for w in widgets:w.setVisible(all(word in hay for word in words))
+    def preview_changed(self,*_):
+        if self.preview_audio.streams:
+            p=self.params()
+            if self.engine.currentIndex()==1:p["adaptive"]=0
+            self.preview_audio.params=p
+    def toggle_preview(self):
+        if self.preview_audio.streams:self.stop_preview();return
+        if self.busy:self.status.setText("Finish the current preview or analysis first.");return
+        if self.main.audio.streams:self.status.setText("Stop Discord audio before private live listening.");return
+        if self.main.seed.live and self.main.seed.live.poll() is None:self.status.setText("Close Seed-VC live first.");return
+        src=self.main.src.currentData();dev=self.main.mon.currentData()
+        if src is None or dev is None or dev==self.main.dst.currentData():self.status.setText("Select microphone and separate headphones in Audio settings.");return
+        try:
+            name=sd.query_devices(dev)["name"].casefold()
+            if "cable" in name or "virtual" in name or "voicemod" in name:raise ValueError("Choose physical headphones, not a virtual cable.")
+            self.preview_audio.params=self.params()
+            if self.engine.currentIndex()==1:self.preview_audio.params["adaptive"]=0
+            self.preview_audio.start(src,dev,None);self.listen_btn.setText("Stop live listen")
+            self.status.setText("Private live DSP preview. AI conversion requires the recorded test. Use headphones at low volume.")
+        except Exception as e:self.status.setText(str(e))
+    def stop_preview(self):
+        self.preview_audio.stop();self.listen_btn.setText("Live listen (headphones)")
+    def done(self,result):
+        self.stop_preview();super().done(result)
     def params(self):return sanitize({k:s.value() for k,s in self.spins.items()})
     def choose_image(self):
         path,_=QFileDialog.getOpenFileName(self,"Choose portrait","","Images (*.png *.jpg *.jpeg *.webp *.bmp)")
@@ -220,6 +254,7 @@ class Editor(QDialog):
             except Exception as e:self.status.setText(str(e))
     def work(self,fn,msg):
         if self.busy:return
+        self.stop_preview()
         self.busy=True;self.status.setText(msg)
         def run():
             try:result=fn();err=""
@@ -328,6 +363,10 @@ class SetupProgress(QDialog):
             self.bar.setValue(max(0,r.stage-1));self.stage.setText("Cancelling setup…" if r.cancel_event.is_set() else f"Stage {r.stage} of 6: {r.stage_text}")
             if r.download_fraction is not None:self.activity.setRange(0,100);self.activity.setValue(round(r.download_fraction*100))
             else:self.activity.setRange(0,0)
+            if r.transfer:
+                current,total,speed,last=r.transfer;age=int(time.monotonic()-last)
+                self.note.setText(f"{current/1e6:.1f} / {total/1e6:.1f} MB | {speed/1e6:.2f} MB/s | last update {age}s ago" if total else f"{current/1e6:.1f} MB received | last update {age}s ago")
+            else:self.note.setText("Stage progress. Waiting for package output or installation.")
         try:
             with r.log.open("rb") as f:
                 f.seek(0,2);f.seek(max(0,f.tell()-18000));txt=f.read().decode("utf8",errors="replace")
@@ -356,7 +395,7 @@ class Main(QMainWindow):
         try:default=Path(json.loads(self.seed_config.read_text(encoding="utf8"))["path"])
         except (OSError,ValueError,KeyError,TypeError):pass
         self.seed=SeedRuntime(default)
-        self.setWindowTitle("Revoicer  |  NPC Voice Library  |  v0.5.1");self.resize(1440,900);self.setMinimumSize(900,600)
+        self.setWindowTitle("Revoicer  |  NPC Voice Library  |  v0.6");self.resize(1440,900);self.setMinimumSize(900,600)
         root=QWidget();self.setCentralWidget(root);outer=QVBoxLayout(root);outer.setContentsMargins(15,12,15,12);outer.setSpacing(12)
         header=QHBoxLayout();outer.addLayout(header);header.addWidget(label("REVOICER","brand"));header.addWidget(label("  /  NPC Voice Library","muted"));header.addStretch()
         self.active_label=label("Active: Natural");header.addWidget(self.active_label);self.start=button("Start audio",self.toggle,"primary");header.addWidget(self.start);header.addWidget(button("Natural voice",self.bypass));header.addWidget(button("Audio settings",self.settings));header.addWidget(button("Phone remote",self.phone));header.addWidget(button("Seed-VC setup",self.seed_setup,"violet"))
