@@ -179,7 +179,7 @@ class Bridge(QObject):
 class Editor(QDialog):
     def __init__(self,main,key=None):
         super().__init__(main);self.main=main;self.key=key;self.setWindowTitle("Voice Workshop")
-        self.data=sanitize(main.lib.all().get(key,{}));self.meta=main.lib.info(key).copy();self.sample=None;self.busy=False;self.converted=None;self.preview_audio=Audio()
+        self.data=sanitize(main.lib.all().get(key,{}));self.meta=main.lib.info(key).copy();self.sample=None;self.busy=False;self.converted=None;self.preview_audio=Audio();self.conversion_dialog=None
         self.bridge=Bridge(self);self.bridge.done.connect(self.completed)
         outer=QVBoxLayout(self);outer.setContentsMargins(10,10,10,10);outer.setSpacing(6)
         self.scroll=QScrollArea();self.scroll.setWidgetResizable(True);self.scroll.setMinimumSize(0,0);self.scroll.setSizePolicy(QSizePolicy.Policy.Ignored,QSizePolicy.Policy.Ignored);outer.addWidget(self.scroll,1)
@@ -243,6 +243,8 @@ class Editor(QDialog):
     def stop_preview(self):
         self.preview_audio.stop();self.listen_btn.setText("Live listen (headphones)")
     def done(self,result):
+        if self.conversion_dialog and not self.conversion_dialog.finished:
+            self.conversion_dialog.show();self.conversion_dialog.raise_();return
         self.stop_preview();super().done(result)
     def params(self):return sanitize({k:s.value() for k,s in self.spins.items()})
     def choose_image(self):
@@ -264,6 +266,7 @@ class Editor(QDialog):
         threading.Thread(target=run,daemon=True).start()
     def completed(self,result,error):
         self.busy=False
+        if self.conversion_dialog and not self.conversion_dialog.finished:self.conversion_dialog.finish(result,error)
         if error:self.status.setText(error);self.status.setToolTip(error);return
         if isinstance(result,dict):
             for k,v in result.items():
@@ -291,6 +294,8 @@ class Editor(QDialog):
         if not p.is_file():raise ValueError("Reference file missing.")
         return p
     def seed_test(self):
+        if self.busy:return
+        if self.main.seed.live and self.main.seed.live.poll() is None:self.status.setText("Stop Seed-VC live in the main window first.");return
         if self.sample is None:self.status.setText("Record a voice sample first.");return
         if self.main.audio.streams:self.status.setText("Stop live audio before benchmarking.");return
         if self.main.seed_busy:self.status.setText("Seed-VC setup is running.");return
@@ -298,7 +303,10 @@ class Editor(QDialog):
         except ValueError as e:self.status.setText(str(e));return
         if not self.main.seed.ready():self.status.setText("Use Seed-VC setup in the main window first.");return
         sample=self.sample.copy();steps=int(self.steps.currentText())
-        self.work(lambda:self.main.seed.convert(sample,ref,steps),"Converting locally. First conversion may download model weights. See revoicer-seed.log.")
+        self.converted=None;self.main.seed.convert_cancel.clear()
+        self.main.seed.convert_log.write_text("REVOICER_STAGE=Preparing conversion\n",encoding="utf8")
+        self.conversion_dialog=ConversionProgress(self,self.main.seed);self.conversion_dialog.show()
+        self.work(lambda:self.main.seed.convert(sample,ref,steps),"AI conversion running. See conversion window.")
     def seed_play(self):
         if self.converted is None:self.status.setText("Convert a sample first.");return
         dev=self.main.mon.currentData()
@@ -344,6 +352,51 @@ class Editor(QDialog):
             if self.engine.currentIndex()==1:self.seed_path()
             self.main.lib.save(dest,self.params(),self.meta);self.main.folder=folder;self.main.selected=dest;self.accept()
         except Exception as e:self.status.setText(str(e));self.status.setToolTip(str(e))
+
+class ConversionProgress(QDialog):
+    def __init__(self,editor,runtime):
+        super().__init__(editor);self.runtime=runtime;self.editor=editor;self.finished=False;self.started=time.monotonic();self.last_log="";self.setWindowTitle("AI voice conversion");self.setWindowModality(Qt.WindowModality.WindowModal)
+        layout=QVBoxLayout(self);layout.addWidget(label("Converting voice sample","heading"))
+        self.stage=label("Starting AI worker…");self.stage.setWordWrap(True);layout.addWidget(self.stage)
+        self.bar=QProgressBar();self.bar.setRange(0,0);layout.addWidget(self.bar)
+        self.elapsed=label("Elapsed: 0s","muted");self.elapsed.setWordWrap(True);layout.addWidget(self.elapsed)
+        self.note=label("First use may download model weights. Percentage is shown only when reported by the AI.","muted");self.note.setWordWrap(True);layout.addWidget(self.note)
+        self.output=QTextEdit();self.output.setReadOnly(True);self.output.document().setMaximumBlockCount(200);self.output.setSizePolicy(QSizePolicy.Policy.Ignored,QSizePolicy.Policy.Ignored);layout.addWidget(self.output,1)
+        row=QHBoxLayout();layout.addLayout(row);self.cancel_btn=button("Cancel conversion",self.cancel);row.addWidget(self.cancel_btn);row.addStretch()
+        self.play_btn=button("Play AI result",self.play,"primary");self.play_btn.setEnabled(False);row.addWidget(self.play_btn)
+        self.timer=QTimer(self);self.timer.timeout.connect(self.refresh);self.timer.start(500)
+        g=(editor.screen() or QApplication.primaryScreen()).availableGeometry();self.resize(min(680,max(280,g.width()-40)),min(480,max(200,g.height()-70)));self.refresh()
+    def refresh(self):
+        self.elapsed.setText(f"Elapsed: {int(time.monotonic()-self.started)}s")
+        try:
+            with self.runtime.convert_log.open("rb") as f:
+                f.seek(0,2);f.seek(max(0,f.tell()-24000));txt=f.read().decode("utf8",errors="replace").replace("\r","\n")
+            if txt!=self.last_log:
+                self.last_log=txt;self.output.setPlainText(txt);self.output.verticalScrollBar().setValue(self.output.verticalScrollBar().maximum())
+            if not self.finished and not self.runtime.convert_cancel.is_set():
+                stages=[line.split("=",1)[1] for line in txt.splitlines() if line.startswith("REVOICER_STAGE=")]
+                if stages:self.stage.setText(stages[-1])
+                last=[line.strip() for line in txt.splitlines() if line.strip()]
+                self.note.setText(last[-1][:220] if last else "Waiting for worker output.")
+        except OSError:pass
+        if self.runtime.convert_cancel.is_set() and not self.finished:self.stage.setText("Cancelling…")
+    def cancel(self):
+        if self.finished:self.close();return
+        self.runtime.cancel_conversion();self.cancel_btn.setEnabled(False);self.stage.setText("Cancelling…")
+    def finish(self,result,error):
+        self.finished=True;self.refresh();self.timer.stop();self.bar.setRange(0,1);self.bar.setValue(0 if error else 1);self.cancel_btn.setEnabled(True);self.cancel_btn.setText("Close")
+        if error:
+            self.stage.setText("Conversion cancelled" if self.runtime.convert_cancel.is_set() else "Conversion failed");self.note.setText(error[-600:]);self.note.setToolTip(error)
+        else:
+            self.stage.setText("Conversion complete — ready to listen");self.note.setText("Click Play AI result to hear the converted sample.");self.play_btn.setEnabled(True)
+    def play(self):
+        self.close();self.editor.seed_play()
+    def reject(self):
+        if not self.finished:self.cancel();return
+        super().reject()
+    def closeEvent(self,event):
+        if not self.finished:self.cancel();event.ignore()
+        else:event.accept()
 
 class SetupProgress(QDialog):
     def __init__(self,main,runtime):
@@ -410,7 +463,7 @@ class Main(QMainWindow):
         right,r=panel();self.preview=QLabel();self.preview.setAlignment(Qt.AlignmentFlag.AlignCenter);self.preview.setMinimumHeight(170);r.addWidget(self.preview)
         self.detail=label("Natural","heading");self.detail.setWordWrap(True);r.addWidget(self.detail);self.path=label("","muted");self.path.setWordWrap(True);r.addWidget(self.path)
         self.tags=label("","muted");self.tags.setWordWrap(True);r.addWidget(self.tags);self.description=label();self.description.setWordWrap(True);r.addWidget(self.description)
-        r.addWidget(button("Activate voice",lambda:self.activate_ui(self.selected),"primary"));r.addWidget(button("Edit preset / duplicate",lambda:self.edit(self.selected)));r.addWidget(button("Adaptive match / preview",lambda:self.edit(self.selected),"violet"));r.addWidget(button("Open Seed-VC live",self.seed_live,"violet"));self.fav=button("Add to favorites",self.favorite);r.addWidget(self.fav)
+        r.addWidget(button("Activate voice",lambda:self.activate_ui(self.selected),"primary"));r.addWidget(button("Edit preset / duplicate",lambda:self.edit(self.selected)));r.addWidget(button("Adaptive match / preview",lambda:self.edit(self.selected),"violet"));r.addWidget(button("Open Seed-VC live",self.seed_live,"violet"));r.addWidget(button("Stop AI process",self.seed_stop));self.fav=button("Add to favorites",self.favorite);r.addWidget(self.fav)
         r.addWidget(button("Move / rename preset",self.move));r.addWidget(button("Delete preset",self.delete));r.addStretch();split.addWidget(right);split.setSizes([250,850,310]);split.setStretchFactor(1,1)
         foot=QHBoxLayout();outer.addLayout(foot);self.status=label("Stopped","muted");foot.addWidget(self.status,1)
         self.meters=[]
@@ -481,6 +534,8 @@ class Main(QMainWindow):
         self.seed_busy=False
         if self.seed_dialog:self.seed_dialog.finish(result,error)
         if self.seed_close_requested:QTimer.singleShot(0,self.close)
+    def seed_stop(self):
+        self.seed.stop_live();self.active_label.setText("Active: "+self.active.rsplit("/",1)[-1])
     def seed_live(self):
         k=self.selected
         if not k:return
@@ -501,7 +556,7 @@ class Main(QMainWindow):
             if si["hostapi"]!=di["hostapi"]:raise ValueError("Select microphone and cable from the same Windows host API.")
             host=sd.query_hostapis(si["hostapi"])["name"]
             self.seed.launch_live(ref,info.get("seed_steps",4),.7,host,si["name"],di["name"])
-            self.active_label.setText("AI window: "+k.rsplit("/",1)[-1])
+            self.active_label.setText("AI launched: "+k.rsplit("/",1)[-1]+" (Stop AI process to exit)")
         except Exception as e:self.error(e)
     def activate(self,k):
         if k in self.lib.all() and self.lib.info(k).get("engine")=="seed":
@@ -585,7 +640,9 @@ class Main(QMainWindow):
             try:self.remote=Remote(ip.strip());QMessageBox.information(self,"Phone remote",f"PC: {ip}:8765\nSession token: {self.remote.token}")
             except Exception as e:self.error(e)
     def tick(self):
-        if self.seed.live and self.seed.live.poll() is not None:self.seed.live=None;self.active_label.setText("Active: "+self.active.rsplit("/",1)[-1])
+        if self.seed.live and self.seed.live.poll() is not None:
+            code=self.seed.live.returncode;self.seed.live=None;self.active_label.setText("Active: "+self.active.rsplit("/",1)[-1])
+            if code:self.error(f"Seed-VC live exited ({code}). See {self.seed.live_log}")
         for m,v in zip(self.meters,[self.audio.level,self.audio.output_level]):m.setValue(int(max(0,min(60,v+60))))
         self.status.setText("Audio error: "+self.audio.error if self.audio.error else (f"Live  /  interruptions: {self.audio.drops}" if self.audio.streams else "Stopped")+("  /  Phone connected" if self.remote else ""))
         if not self.remote:return
