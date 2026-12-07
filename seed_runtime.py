@@ -16,6 +16,7 @@ DEPS=["numpy==1.26.4","scipy==1.13.1","librosa==0.10.2","huggingface-hub==0.28.1
 WORKER=r'''
 import argparse, json, time, os, sys
 from pathlib import Path
+print("REVOICER_STAGE=Initializing Python and GPU",flush=True)
 import torch
 from huggingface_hub import hf_hub_download
 import inference
@@ -27,12 +28,15 @@ def main():
     if not torch.cuda.is_available():raise RuntimeError("CUDA unavailable. Check NVIDIA driver and CUDA PyTorch installation.")
     device=torch.cuda.get_device_properties(0)
     torch.cuda.reset_peak_memory_stats()
+    print("REVOICER_STAGE=Downloading or checking Seed-VC weights",flush=True)
     checkpoint=hf_hub_download("Plachta/Seed-VC","DiT_uvit_tat_xlsr_ema.pth",cache_dir="./checkpoints")
     config=str(Path("configs/presets/config_dit_mel_seed_uvit_xlsr_tiny.yml").resolve())
     start=time.perf_counter()
+    print("REVOICER_STAGE=Loading remaining models and converting speech",flush=True)
     inference.main(argparse.Namespace(source=a.source,target=a.target,output=a.output,
         diffusion_steps=a.steps,length_adjust=1.0,inference_cfg_rate=0.0,f0_condition=False,
         auto_f0_adjust=False,semi_tone_shift=0,checkpoint=checkpoint,config=config,fp16=True))
+    print("REVOICER_STAGE=Finalizing converted audio",flush=True)
     torch.cuda.synchronize()
     print("REVOICER_RESULT="+json.dumps(dict(gpu=device.name,peak_mib=round(torch.cuda.max_memory_allocated()/1048576),
          reserved_mib=round(torch.cuda.max_memory_reserved()/1048576),total_mib=round(device.total_memory/1048576),
@@ -48,6 +52,9 @@ class SeedRuntime:
         self.marker=self.root/"ready.json"
         self.log=self.root/"revoicer-seed.log"
         self.live=None
+        self.convert_log=self.root/"revoicer-conversion.log"
+        self.live_log=self.root/"revoicer-live.log"
+        self.convert_cancel=threading.Event();self.convert_lock=threading.Lock()
         self.cancel_event=threading.Event()
         self.stage=0;self.stage_text="Preparing setup";self.download_fraction=None;self.transfer=None;self.last_progress=None
     def cancel(self):self.cancel_event.set()
@@ -143,26 +150,51 @@ class SeedRuntime:
         self.run([self.python,"-c","import torch, inference; print(torch.__version__,torch.cuda.is_available()); assert torch.cuda.is_available(), 'CUDA not available'; print(torch.cuda.get_device_name(0)); print((torch.ones(16,device='cuda',dtype=torch.float16)*2).sum().item())"],self.code)
         self.check_cancel();self.marker.write_text(json.dumps({"revision":REV}),encoding="utf8");self.stage=7;self.stage_text="Setup complete"
         return f"Installed on {self.root}. Model weights download on first conversion."
+    def cancel_conversion(self):
+        self.convert_cancel.set()
     def convert(self,sample,reference,steps=4):
+        if not self.convert_lock.acquire(blocking=False):raise RuntimeError("A conversion is already running.")
+        try:return self._convert(sample,reference,steps)
+        finally:self.convert_lock.release()
+    def _convert(self,sample,reference,steps):
         if not self.ready():raise RuntimeError("Install Seed-VC first.")
-        if self.live and self.live.poll() is None:raise RuntimeError("Close the Seed-VC live window first.")
+        if self.live and self.live.poll() is None:raise RuntimeError("Stop Seed-VC live first.")
         import soundfile as sf
         steps=max(4,min(10,int(steps)))
+        # Refresh the worker even on previously installed runtimes.
+        (self.code/"revoicer_worker.py").write_text(WORKER,encoding="utf8")
         with tempfile.TemporaryDirectory(dir=self.root) as tmp:
-            tmp=Path(tmp);src=tmp/"source.wav";out=tmp/"output";sf.write(src,sample,48000)
-            cmd=[str(self.python),str(self.code/"revoicer_worker.py"),"--source",str(src),"--target",str(Path(reference).resolve()),"--output",str(out),"--steps",str(steps)]
-            p=subprocess.run(cmd,cwd=self.code,env=self.env(),capture_output=True,text=True,encoding="utf8",errors="replace",creationflags=flags())
-            with self.log.open("a",encoding="utf8") as f:f.write(p.stdout+"\n"+p.stderr+"\n")
-            if p.returncode:raise RuntimeError(f"Conversion failed. See {self.log}\n"+(p.stderr.strip().splitlines()[-1] if p.stderr.strip() else ""))
+            tmp=Path(tmp);src=tmp/"source.wav";out=tmp/"output";out.mkdir();sf.write(src,sample,48000)
+            cmd=[str(self.python),"-u",str(self.code/"revoicer_worker.py"),"--source",str(src),"--target",str(Path(reference).resolve()),"--output",str(out),"--steps",str(steps)]
+            with self.convert_log.open("wb") as f:
+                f.write(b"REVOICER_STAGE=Starting sample conversion\n");f.flush()
+                p=subprocess.Popen(cmd,cwd=self.code,env=self.env(),stdout=f,stderr=subprocess.STDOUT,creationflags=flags())
+                while p.poll() is None:
+                    if self.convert_cancel.wait(.2):
+                        self.terminate_tree(p)
+                        raise InterruptedError("Conversion cancelled. Downloaded models are retained.")
+            if self.convert_cancel.is_set():raise InterruptedError("Conversion cancelled.")
+            output=self.convert_log.read_text(encoding="utf8",errors="replace")
+            if p.returncode:
+                tail="\n".join(output.strip().splitlines()[-6:])
+                raise RuntimeError(f"AI conversion failed (exit {p.returncode}). See {self.convert_log}\n{tail}")
             files=list(out.glob("*.wav"))
-            if len(files)!=1:raise RuntimeError("Seed-VC did not produce one WAV.")
+            if len(files)!=1:raise RuntimeError(f"Seed-VC did not produce one WAV. See {self.convert_log}")
             audio,rate=sf.read(files[0],dtype="float32",always_2d=True)
             g=gcd(rate,48000);audio=resample_poly(audio.mean(axis=1),48000//g,rate//g).astype(np.float32)
-            match=re.search(r"RTF:\s*([0-9.eE+-]+)",p.stdout)
-            stats=re.search(r"REVOICER_RESULT=(\{[^\n]+\})",p.stdout)
+            match=re.search(r"RTF:\s*([0-9.eE+-]+)",output)
+            stats=re.search(r"REVOICER_RESULT=(\{[^\n]+\})",output)
             info=json.loads(stats.group(1)) if stats else {}
             if match:info["rtf"]=float(match.group(1))
             return audio,info
+    @staticmethod
+    def terminate_tree(p):
+        if p.poll() is not None:return
+        if os.name=="nt":
+            try:subprocess.run(["taskkill","/PID",str(p.pid),"/T","/F"],stdout=subprocess.DEVNULL,stderr=subprocess.DEVNULL,creationflags=flags(),timeout=10)
+            except (OSError,subprocess.TimeoutExpired):pass
+        if p.poll() is None:p.kill()
+        p.wait()
     def launch_live(self,reference,steps=4,block=.7,host="",source="",dest=""):
         if not self.ready():raise RuntimeError("Install Seed-VC first.")
         if self.live and self.live.poll() is None:raise RuntimeError("Seed-VC live window already open.")
@@ -171,13 +203,13 @@ class SeedRuntime:
              "inference_cfg_rate":0.0,"max_prompt_length":3.0,"block_time":max(.3,min(1.,float(block))),
              "crossfade_length":.04,"extra_time_ce":2.5,"extra_time":.5,"extra_time_right":.02}
         path=self.code/"configs"/"inuse"/"config.json";path.parent.mkdir(parents=True,exist_ok=True);path.write_text(json.dumps(cfg),encoding="utf8")
-        with self.log.open("ab") as f:
+        if self.convert_lock.locked():raise RuntimeError("Cancel or finish the sample conversion first.")
+        with self.live_log.open("wb") as f:
+            f.write(b"Starting Seed-VC live process\n");f.flush()
             self.live=subprocess.Popen([str(self.python),str(self.code/"real-time-gui.py"),"--fp16","True"],cwd=self.code,env=self.env(),stdout=f,stderr=subprocess.STDOUT,creationflags=flags())
     def stop_live(self):
         if self.live and self.live.poll() is None:
-            self.live.terminate()
-            try:self.live.wait(timeout=3)
-            except subprocess.TimeoutExpired:self.live.kill()
+            self.terminate_tree(self.live)
         self.live=None
 
 def extract_reference(source,dest,seconds=3):
