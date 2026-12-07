@@ -82,7 +82,7 @@ class Voice:
                 idx=(pos+np.arange(n)-32-ph*window)%len(self.pitchbuf.buf)
                 i=idx.astype(int)
                 frac=idx-i
-                sample=self.pitchbuf.buf[i]*(1-frac)+self.pitchbuf.buf[(i+1)%len(self.pitchbuf.buf)]*frac
+                sample=self.pitchbuf.buf[i%len(self.pitchbuf.buf)]*(1-frac)+self.pitchbuf.buf[(i+1)%len(self.pitchbuf.buf)]*frac
                 y+=sample*np.sin(np.pi*ph)**2
             x=y.astype(np.float32)
         bands=[]
