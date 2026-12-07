@@ -285,7 +285,8 @@ class Main(QMainWindow):
         self.meters=[]
         for s in ["Input","Output"]:
             foot.addWidget(label(s,"muted"));p=QProgressBar();p.setRange(0,60);p.setTextVisible(False);p.setFixedWidth(125);foot.addWidget(p);self.meters.append(p)
-        self.src=QComboBox();self.dst=QComboBox();self.mon=QComboBox()
+        self.src=QComboBox(self);self.dst=QComboBox(self);self.mon=QComboBox(self)
+        for w in (self.src,self.dst,self.mon):w.hide()
         if not smoke:self.devices()
         self.rebuild();self.timer=QTimer(self);self.timer.timeout.connect(self.tick);self.timer.start(100)
     def error(self,e):QMessageBox.warning(self,"Revoicer",str(e))
@@ -334,7 +335,8 @@ class Main(QMainWindow):
     def bypass(self):
         self.audio.bypass=not self.audio.bypass;self.active_label.setText("Active: "+("Natural (bypass)" if self.audio.bypass else self.active.rsplit("/",1)[-1]))
     def edit(self,k):
-        if Editor(self,k).exec()==QDialog.DialogCode.Accepted:self.rebuild()
+        editor=Editor(self,k)
+        if editor.exec()==QDialog.DialogCode.Accepted:self.search.clear();self.rebuild()
     def favorite(self):
         if not self.selected:return
         k=self.selected;info=self.lib.info(k).copy();info["favorite"]=not info.get("favorite",False);self.lib.meta[k]=info
@@ -382,6 +384,7 @@ class Main(QMainWindow):
         if self.audio.streams:self.error("Stop live audio before changing routes.");return
         d=QDialog(self);d.setWindowTitle("Audio settings");d.resize(700,260);l=QFormLayout(d)
         l.addRow("Microphone",self.src);l.addRow("Discord output (CABLE Input)",self.dst);l.addRow("Headphone monitor",self.mon)
+        for w in (self.src,self.dst,self.mon):w.show()
         l.addRow(label("Discord input device: CABLE Output. Keep Discord output on headphones.","muted"));l.addRow(button("Refresh devices",self.devices))
         l.addRow(button("Done",d.accept,"primary"));d.exec()
         for w in (self.src,self.dst,self.mon):w.setParent(self);w.hide()
