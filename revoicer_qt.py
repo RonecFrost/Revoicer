@@ -14,6 +14,7 @@ from voice import RATE,BLOCK,DEFAULT,CONTROLS,ADAPTIVE_CONTROLS,PRESETS,Voice,sa
 from adaptive import profile_file
 from remote import Remote
 from seed_runtime import SeedRuntime, extract_reference
+from version import __version__
 
 DATA=Path.home()/"Revoicer"
 STYLE="""
@@ -448,9 +449,9 @@ class Main(QMainWindow):
         try:default=Path(json.loads(self.seed_config.read_text(encoding="utf8"))["path"])
         except (OSError,ValueError,KeyError,TypeError):pass
         self.seed=SeedRuntime(default)
-        self.setWindowTitle("Revoicer  |  NPC Voice Library  |  v0.6");self.resize(1440,900);self.setMinimumSize(900,600)
+        self.setWindowTitle(f"Revoicer v{__version__}  |  NPC Voice Library");self.resize(1440,900);self.setMinimumSize(900,600)
         root=QWidget();self.setCentralWidget(root);outer=QVBoxLayout(root);outer.setContentsMargins(15,12,15,12);outer.setSpacing(12)
-        header=QHBoxLayout();outer.addLayout(header);header.addWidget(label("REVOICER","brand"));header.addWidget(label("  /  NPC Voice Library","muted"));header.addStretch()
+        header=QHBoxLayout();outer.addLayout(header);header.addWidget(label("REVOICER","brand"));header.addWidget(label(f"v{__version__}  /  NPC Voice Library","muted"));header.addStretch()
         self.active_label=label("Active: Natural");header.addWidget(self.active_label);self.start=button("Start audio",self.toggle,"primary");header.addWidget(self.start);header.addWidget(button("Natural voice",self.bypass));header.addWidget(button("Audio settings",self.settings));header.addWidget(button("Phone remote",self.phone));header.addWidget(button("Seed-VC setup",self.seed_setup,"violet"))
         bar=QHBoxLayout();outer.addLayout(bar);self.search=QLineEdit();self.search.setPlaceholderText("Search voices, folders or tags…");self.search.textChanged.connect(self.grid);bar.addWidget(self.search,1)
         self.sort=QComboBox();self.sort.addItems(["Name","Favorites first"]);self.sort.currentIndexChanged.connect(self.grid);bar.addWidget(self.sort)
