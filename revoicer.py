@@ -1,12 +1,15 @@
 import json
 import queue
+import threading
+from tkinter import filedialog
+from adaptive import profile_file
 import tkinter as tk
 from tkinter import ttk, messagebox, simpledialog
 from pathlib import Path
 import numpy as np
 import sounddevice as sd
 from remote import Remote
-from voice import RATE, BLOCK, DEFAULT, CONTROLS, PRESETS, Voice, sanitize
+from voice import RATE, BLOCK, DEFAULT, CONTROLS, ADAPTIVE_CONTROLS, PRESETS, Voice, sanitize
 
 DATA = Path.home()/ "Revoicer"
 DATA.mkdir(exist_ok=True)
@@ -87,18 +90,29 @@ class Audio:
 class App:
     def __init__(self,root):
         self.root=root
-        root.title("Revoicer | NPC Voice Workshop v0.2")
+        root.title("Revoicer | NPC Voice Workshop v0.3")
         root.geometry("1020x820")
         root.minsize(760,610)
         root.configure(bg="#151821")
         self.audio=Audio()
         self.remote=None
         self.custom={}
+        self.folder=""
+        self.active="Natural"
+        self.folders=set()
+        self.library=DATA/"library"
+        self.library.mkdir(exist_ok=True)
         try:
             raw=json.loads(FILE.read_text(encoding="utf8"))
             if isinstance(raw,dict):
                 self.custom={str(k):sanitize(v) for k,v in raw.items() if isinstance(v,dict)}
         except (OSError,ValueError): pass
+        for p in self.library.rglob("*"):
+            if p.is_dir():self.folders.add(p.relative_to(self.library).as_posix())
+            elif p.suffix==".json":
+                try:self.custom[p.relative_to(self.library).as_posix()[:-5]]=sanitize(json.loads(p.read_text(encoding="utf8")))
+                except (ValueError,OSError):pass
+        self.persist()
         style=ttk.Style(root); style.theme_use("clam")
         style.configure(".",background="#202431",foreground="#e4e7ee",fieldbackground="#303645",font=("Segoe UI",10))
         style.configure("TFrame",background="#151821")
@@ -113,7 +127,7 @@ class App:
         style.configure("Horizontal.TProgressbar",background="#55b6a8",troughcolor="#303645")
         base=ttk.Frame(root,padding=18); base.pack(fill="both",expand=True)
         ttk.Label(base,text="REVOICER",style="Title.TLabel").pack(anchor="w")
-        ttk.Label(base,text="NPC voice workshop  /  Local CPU processing  /  v0.2",style="Sub.TLabel").pack(anchor="w",pady=(0,10))
+        ttk.Label(base,text="NPC voice workshop  /  Local CPU processing  /  v0.3",style="Sub.TLabel").pack(anchor="w",pady=(0,10))
         routes=ttk.Frame(base); routes.pack(fill="x")
         self.inbox=ttk.Combobox(routes,state="readonly"); self.outbox=ttk.Combobox(routes,state="readonly"); self.monbox=ttk.Combobox(routes,state="readonly")
         for i,(label,box) in enumerate([("Microphone input",self.inbox),("Discord output (CABLE Input)",self.outbox),("Headphone monitor (optional)",self.monbox)]):
@@ -133,35 +147,21 @@ class App:
             ttk.Label(meters,text=name).grid(row=0,column=i,sticky="w")
             m=ttk.Progressbar(meters,maximum=60); m.grid(row=1,column=i,sticky="ew",padx=(0,8)); self.meters.append(m)
             meters.columnconfigure(i,weight=1)
-        panel=ttk.Frame(base); panel.pack(fill="both",expand=True)
-        side=ttk.Frame(panel); side.pack(side="left",fill="y",padx=(0,16))
-        ttk.Label(side,text="NPC presets").pack(anchor="w",pady=(0,4))
-        self.list=tk.Listbox(side,width=25,bg="#202431",fg="#e4e7ee",selectbackground="#4b6382",highlightthickness=0,exportselection=False,font=("Segoe UI",11))
-        self.list.pack(fill="both",expand=True)
-        self.list.bind("<<ListboxSelect>>",self.select)
-        ttk.Button(side,text="Save as new preset",command=self.save).pack(fill="x",pady=(6,0))
-        ttk.Button(side,text="Delete custom preset",command=self.delete).pack(fill="x",pady=4)
-        ttk.Button(side,text="Reset all controls",command=lambda:self.load(DEFAULT)).pack(fill="x")
-        editor=ttk.Frame(panel); editor.pack(side="left",fill="both",expand=True)
-        ttk.Label(editor,text="Voice effects (changes apply live)").pack(anchor="w")
-        canvas=tk.Canvas(editor,bg="#151821",highlightthickness=0)
-        bar=ttk.Scrollbar(editor,orient="vertical",command=canvas.yview)
-        canvas.configure(yscrollcommand=bar.set)
-        bar.pack(side="right",fill="y"); canvas.pack(side="left",fill="both",expand=True)
-        rows=ttk.Frame(canvas); win=canvas.create_window((0,0),window=rows,anchor="nw")
-        rows.bind("<Configure>",lambda e:canvas.configure(scrollregion=canvas.bbox("all")))
-        canvas.bind("<Configure>",lambda e:canvas.itemconfigure(win,width=e.width))
-        canvas.bind("<Enter>",lambda e:canvas.bind_all("<MouseWheel>",lambda ev:canvas.yview_scroll(int(-ev.delta/120),"units")))
-        canvas.bind("<Leave>",lambda e:canvas.unbind_all("<MouseWheel>"))
-        self.vars={}; self.labels={}
-        for i,(key,label,lo,hi,step) in enumerate(CONTROLS):
-            ttk.Label(rows,text=label).grid(row=i,column=0,sticky="w",pady=6)
-            v=tk.DoubleVar(value=DEFAULT[key]); self.vars[key]=v
-            lab=ttk.Label(rows,text=str(DEFAULT[key]),width=7); self.labels[key]=lab
-            slider=ttk.Scale(rows,from_=lo,to=hi,variable=v,command=lambda value,k=key,s=step:self.changed(k,s,value))
-            slider.grid(row=i,column=1,sticky="ew",padx=10)
-            lab.grid(row=i,column=2,sticky="e")
-        rows.columnconfigure(1,weight=1)
+        self.active_label=ttk.Label(base,text="Active voice: Natural",style="Title.TLabel")
+        self.active_label.pack(anchor="w",pady=8)
+        nav=ttk.Frame(base);nav.pack(fill="x")
+        ttk.Button(nav,text="Up",command=self.up).pack(side="left")
+        self.path_label=ttk.Label(nav,text="Voice Library");self.path_label.pack(side="left",padx=12)
+        ttk.Button(nav,text="New folder",command=self.new_folder).pack(side="right")
+        ttk.Button(nav,text="New preset",command=lambda:self.edit_preset(None)).pack(side="right",padx=8)
+        self.list=ttk.Treeview(base,columns=("type",),show="tree headings",selectmode="browse")
+        self.list.heading("#0",text="Name");self.list.heading("type",text="Kind")
+        self.list.column("type",width=110,stretch=False);self.list.pack(fill="both",expand=True,pady=8)
+        self.list.bind("<Double-1>",lambda e:self.select())
+        self.list.bind("<Return>",lambda e:self.select())
+        actions=ttk.Frame(base);actions.pack(fill="x")
+        for text,fn in [("Open / Activate",self.select),("Edit / duplicate",self.edit_selected),("Move / rename",self.move_selected),("Delete",self.delete)]:
+            ttk.Button(actions,text=text,command=fn).pack(side="left",padx=4)
         ttk.Label(base,text="Use headphones for monitoring. In Discord select CABLE Output as the microphone.",style="Sub.TLabel").pack(anchor="w",pady=(10,0))
         self.refresh(); self.populate(); self.update_params()
         root.protocol("WM_DELETE_WINDOW",self.close)
@@ -192,42 +192,134 @@ class App:
             if mon==dest: raise ValueError("Monitor and Discord output must be different devices.")
             self.audio.start(src,dest,mon); self.startbtn.configure(text="Stop audio")
         except Exception as e: messagebox.showerror("Cannot start audio",str(e)+"\nSelect compatible 48 kHz devices. Install VB-CABLE if needed.")
-    def changed(self,key,step,value):
-        v=round(float(value)/step)*step
-        self.vars[key].set(v); self.update_params()
     def update_params(self):
-        self.audio.params=sanitize({k:v.get() for k,v in self.vars.items()})
         self.audio.bypass=self.bypass.get()
-        for k,v in self.audio.params.items(): self.labels[k].configure(text=f"{v:g}")
+        self.active_label.configure(text="Active voice: "+("Natural (bypass)" if self.audio.bypass else self.active))
     def load(self,values):
-        for k,v in sanitize(values).items(): self.vars[k].set(v)
+        self.audio.params=sanitize(values)
         self.update_params()
+    def key(self,name):
+        return self.folder+"/"+name if self.folder else name
+    def valid(self,key):
+        if not key or len(key)>240:raise ValueError("Invalid path")
+        for part in key.split("/"):
+            if not part.strip() or part in (".","..") or part[-1] in " ." or any(ch in part for ch in '<>:"\\|?*') or any(ord(ch)<32 for ch in part) or part.split(".")[0].upper() in {"CON","PRN","AUX","NUL",*[f"COM{i}" for i in range(1,10)],*[f"LPT{i}" for i in range(1,10)]}:
+                raise ValueError("Invalid folder or preset name")
+        return key
     def populate(self):
-        self.list.delete(0,"end")
-        for name in [*PRESETS,*self.custom]: self.list.insert("end",name)
-    def select(self,event=None):
-        sel=self.list.curselection()
-        if sel:
-            name=self.list.get(sel[0]); self.load(self.custom.get(name,PRESETS.get(name,{})))
-    def persist(self):
+        self.list.delete(*self.list.get_children())
+        self.path_label.configure(text="Voice Library / "+self.folder)
+        prefix=self.folder+"/" if self.folder else ""
+        folders=set(self.folders)
+        for key in self.custom:
+            parts=key.split("/")
+            folders.update("/".join(parts[:i]) for i in range(1,len(parts)))
+        for key in sorted(folders):
+            if key.startswith(prefix) and "/" not in key[len(prefix):]:
+                self.list.insert("","end",text=key[len(prefix):],values=("Folder",),iid="f:"+key)
+        for key in sorted({**PRESETS,**self.custom}):
+            if key.startswith(prefix) and "/" not in key[len(prefix):]:
+                self.list.insert("","end",text=key[len(prefix):],values=("Built-in" if key in PRESETS else "Preset",),iid="p:"+key)
+    def selected(self):
+        sel=self.list.selection()
+        return sel[0] if sel else ""
+    def select(self):
+        item=self.selected()
+        if item.startswith("f:"):
+            self.folder=item[2:];self.populate()
+        elif item.startswith("p:"):
+            self.active=item[2:];self.bypass.set(False);self.load({**PRESETS,**self.custom}[self.active])
+    def up(self):
+        self.folder=self.folder.rpartition("/")[0];self.populate()
+    def new_folder(self):
+        name=simpledialog.askstring("New folder","Folder name:",parent=self.root)
+        if not name:return
         try:
-            tmp=FILE.with_suffix(".tmp")
-            tmp.write_text(json.dumps(self.custom,indent=2),encoding="utf8"); tmp.replace(FILE)
-        except OSError as e: messagebox.showerror("Preset save failed",str(e))
-    def save(self):
-        name=simpledialog.askstring("Save voice","NPC or preset name:",parent=self.root)
-        if not name or not name.strip(): return
-        name=name.strip()
-        if name in PRESETS: messagebox.showinfo("Built-in preset","Choose a different name."); return
-        if name in self.custom and not messagebox.askyesno("Overwrite?",name): return
-        self.custom[name]=self.audio.params.copy(); self.persist(); self.populate()
-        idx=self.list.get(0,"end").index(name); self.list.selection_set(idx); self.list.see(idx)
+            key=self.valid(self.key(name.strip()));(self.library/key).mkdir(parents=True,exist_ok=True);self.folders.add(key);self.populate()
+        except (ValueError,OSError) as e:messagebox.showerror("Folder",str(e))
+    def persist(self):
+        for key,p in self.custom.items():
+            try:
+                path=self.library/(self.valid(key)+".json");path.parent.mkdir(parents=True,exist_ok=True)
+                tmp=path.with_suffix(".tmp");tmp.write_text(json.dumps(p,indent=2),encoding="utf8");tmp.replace(path)
+            except (OSError,ValueError):continue
+        # Keep the previous presets.json as a migration backup, not a live store.
+        if FILE.exists():
+            try:FILE.rename(DATA/"presets-v02-backup.json")
+            except OSError:pass
+    def edit_selected(self):
+        item=self.selected()
+        if item.startswith("p:"):self.edit_preset(item[2:])
+    def edit_preset(self,key):
+        win=tk.Toplevel(self.root);win.title("Preset Workshop");win.geometry("740x730")
+        name=tk.StringVar(value=key.split("/")[-1] if key and key not in PRESETS else (key+" copy" if key else ""))
+        top=ttk.Frame(win,padding=10);top.pack(fill="x")
+        ttk.Label(top,text="Preset name").pack(side="left");ttk.Entry(top,textvariable=name).pack(side="left",fill="x",expand=True,padx=8)
+        data=sanitize({**PRESETS,**self.custom}.get(key,{}))
+        vars={};labels={}
+        status=tk.StringVar(value="Changes are private until you save and activate.")
+        def analyze():
+            files=filedialog.askopenfilenames(parent=win,title="Choose clean reference speech",filetypes=[("Audio","*.wav *.flac *.ogg *.mp3"),("All files","*.*")])
+            if not files:return
+            status.set("Analyzing reference recordings...")
+            def work():
+                try:
+                    profiles=[profile_file(f) for f in files]
+                    result={k:float(np.median([p[k] for p in profiles])) for k in profiles[0]}
+                    def apply():
+                        if not win.winfo_exists():return
+                        for k,v in result.items():vars[k].set(v)
+                        status.set("Reference analyzed. Save preset, then activate to try adaptive matching.")
+                    self.root.after(0,apply)
+                except Exception as e:
+                    msg=str(e);self.root.after(0,lambda:status.set(msg) if win.winfo_exists() else None)
+            threading.Thread(target=work,daemon=True).start()
+        ttk.Button(top,text="Import reference audio",command=analyze).pack(side="right")
+        ttk.Label(win,textvariable=status,wraplength=650).pack(fill="x",padx=10)
+        canvas=tk.Canvas(win,bg="#151821",highlightthickness=0);bar=ttk.Scrollbar(win,command=canvas.yview);canvas.configure(yscrollcommand=bar.set)
+        bar.pack(side="right",fill="y");canvas.pack(fill="both",expand=True)
+        rows=ttk.Frame(canvas,padding=10);wid=canvas.create_window((0,0),window=rows,anchor="nw")
+        rows.bind("<Configure>",lambda e:canvas.configure(scrollregion=canvas.bbox("all")))
+        canvas.bind("<Configure>",lambda e:canvas.itemconfigure(wid,width=e.width))
+        for i,(k,label,lo,hi,step) in enumerate(CONTROLS+ADAPTIVE_CONTROLS):
+            v=tk.DoubleVar(value=data[k]);vars[k]=v
+            ttk.Label(rows,text=label).grid(row=i,column=0,sticky="w",pady=5)
+            ttk.Scale(rows,from_=lo,to=hi,variable=v).grid(row=i,column=1,sticky="ew",padx=8)
+            lab=ttk.Label(rows,width=9);lab.grid(row=i,column=2)
+            v.trace_add("write",lambda *_,v=v,lab=lab:lab.configure(text=f"{v.get():.1f}"));lab.configure(text=f"{v.get():.1f}")
+        rows.columnconfigure(1,weight=1)
+        def save():
+            try:
+                dest=self.valid(self.key(name.get().strip()))
+                if dest in PRESETS:raise ValueError("Choose a custom name")
+                if dest in self.custom and dest!=key and not messagebox.askyesno("Replace?",dest,parent=win):return
+                self.custom[dest]=sanitize({k:v.get() for k,v in vars.items()});self.persist();self.populate();win.destroy()
+            except (ValueError,OSError) as e:messagebox.showerror("Save",str(e),parent=win)
+        ttk.Button(rows,text="Save preset",command=save).grid(row=len(vars),column=0,pady=10)
+        ttk.Button(rows,text="Cancel",command=win.destroy).grid(row=len(vars),column=1,pady=10)
+    def move_selected(self):
+        item=self.selected()
+        if not item.startswith("p:") or item[2:] not in self.custom:return
+        old=item[2:];new=simpledialog.askstring("Move / rename","Full path relative to Voice Library:",initialvalue=old,parent=self.root)
+        if not new or new==old:return
+        try:
+            new=self.valid(new.strip())
+            if new in self.custom or new in PRESETS:raise ValueError("Name exists")
+            path=self.library/(new+".json");path.parent.mkdir(parents=True,exist_ok=True)
+            (self.library/(old+".json")).replace(path);self.custom[new]=self.custom.pop(old)
+            if self.active==old:self.active=new;self.update_params()
+            self.populate()
+        except (OSError,ValueError) as e:messagebox.showerror("Move",str(e))
     def delete(self):
-        sel=self.list.curselection()
-        if not sel:return
-        name=self.list.get(sel[0])
-        if name in self.custom and messagebox.askyesno("Delete preset?",name):
-            del self.custom[name]; self.persist(); self.populate()
+        item=self.selected()
+        if item.startswith("p:") and item[2:] in self.custom and messagebox.askyesno("Delete preset?",item[2:]):
+            key=item[2:]
+            try:(self.library/(key+".json")).unlink(missing_ok=True);del self.custom[key];self.populate()
+            except OSError as e:messagebox.showerror("Delete",str(e))
+        elif item.startswith("f:"):
+            key=item[2:]
+            try:(self.library/key).rmdir();self.folders.discard(key);self.populate()
+            except OSError:messagebox.showinfo("Folder","Only empty folders can be deleted.")
     def toggle_remote(self):
         if self.remote:
             self.remote.stop();self.remote=None
@@ -252,12 +344,13 @@ class App:
                 elif path=="/activate":
                     name=p.get("name")
                     if name not in library:raise ValueError("Unknown preset")
-                    self.bypass.set(False);self.load(library[name]);result={"message":"Activated "+name}
+                    self.active=name;self.bypass.set(False);self.load(library[name]);result={"message":"Activated "+name}
                 elif path=="/apply":
-                    self.bypass.set(False);self.load(p);result={"message":"Applied current sliders"}
+                    self.active="Remote preview";self.bypass.set(False);self.load(p);result={"message":"Applied current sliders"}
                 elif path=="/upload":
                     name=str(p.get("name","")).strip();params=p.get("params")
-                    if not name or len(name)>80 or not isinstance(params,dict):raise ValueError("Invalid preset")
+                    if not name or len(name)>240 or not isinstance(params,dict):raise ValueError("Invalid preset")
+                    self.valid(name)
                     if name in library:raise ValueError("Name already exists; choose a new name")
                     if len(self.custom)>=500:raise ValueError("Preset library full")
                     self.custom[name]=sanitize(params);self.persist();self.populate();result={"message":"Uploaded "+name,"presets":{k:sanitize(v) for k,v in {**PRESETS,**self.custom}.items()}}
